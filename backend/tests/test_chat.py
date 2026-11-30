@@ -362,6 +362,303 @@ async def test_chat_draft_email_creates_draft_and_never_claims_it_was_sent(clien
 
 
 @pytest.mark.asyncio
+async def test_chat_jira_ticket_proposal_requires_confirmation_before_creating(client, monkeypatch, db_session):
+    """Asking to create a Jira ticket must only PROPOSE it first — nothing
+    actually created yet — and the answer must not claim otherwise."""
+
+    async def fake_generate_with_tools_jira(query: str, tool_schemas: list[dict]):
+        return [{"name": "propose_jira_ticket", "args": {
+            "summary": "Fix login page typo",
+            "description": "The login page has a typo in the welcome message.",
+        }}]
+
+    monkeypatch.setattr("app.routers.chat.generate_with_tools", fake_generate_with_tools_jira)
+
+    token = register_and_login(client, "jiraproposer@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = client.post(
+        "/api/v1/chat",
+        json={"query": "create a jira ticket to fix the login page typo"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["source"] == "jira"
+    answer_lower = data["answer"].lower()
+    assert "fix login page typo" in answer_lower or "login page typo" in answer_lower
+    for false_claim in ("ticket created", "ticket has been created", "created the ticket"):
+        assert false_claim not in answer_lower
+
+
+@pytest.mark.asyncio
+async def test_chat_jira_ticket_created_after_user_confirms_in_next_message(client, monkeypatch, db_session):
+    """End-to-end: propose -> user replies 'yes' in a SEPARATE chat message ->
+    the ticket actually gets created, without resending any conversation
+    history — the pending action is looked up purely by conversation_id."""
+
+    async def fake_generate_with_tools_jira(query: str, tool_schemas: list[dict]):
+        return [{"name": "propose_jira_ticket", "args": {
+            "summary": "Fix login page typo",
+            "description": "The login page has a typo in the welcome message.",
+        }}]
+
+    class MockCreateResponse:
+        status_code = 201
+
+        def json(self):
+            return {"key": "PROJ-42"}
+
+    async def mock_get(self_or_client, url, *args, **kwargs):
+        class MockGetResponse:
+            status_code = 200
+
+            def raise_for_status(self_inner):
+                pass
+
+            def json(self_inner):
+                if "accessible-resources" in url:
+                    return [{"id": "cloud-123"}]
+                if "project/search" in url:
+                    return {"values": [{"key": "PROJ"}]}
+                return {}
+        return MockGetResponse()
+
+    async def mock_post(self_or_client, url, *args, **kwargs):
+        return MockCreateResponse()
+
+    async def fake_get_decrypted_token(*args, **kwargs):
+        return "mock-write-token"
+
+    monkeypatch.setattr("app.routers.chat.generate_with_tools", fake_generate_with_tools_jira)
+    monkeypatch.setattr("app.services.jira_write_service.get_decrypted_token", fake_get_decrypted_token)
+    monkeypatch.setattr("httpx.AsyncClient.get", mock_get)
+    monkeypatch.setattr("httpx.AsyncClient.post", mock_post)
+
+    token = register_and_login(client, "jiraconfirmer@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    propose_resp = client.post(
+        "/api/v1/chat",
+        json={"query": "create a jira ticket to fix the login page typo"},
+        headers=headers,
+    )
+    assert propose_resp.status_code == 200
+    conversation_id = propose_resp.json()["conversation_id"]
+
+    confirm_resp = client.post(
+        "/api/v1/chat",
+        json={"query": "yes", "conversation_id": conversation_id},
+        headers=headers,
+    )
+    assert confirm_resp.status_code == 200
+    data = confirm_resp.json()
+    assert data["source"] == "jira"
+    assert "PROJ-42" in data["answer"]
+
+
+@pytest.mark.asyncio
+async def test_chat_jira_ticket_proposal_cancelled_when_user_says_no(client, monkeypatch, db_session):
+    """Replying 'no' to a pending proposal must cancel it, not create anything,
+    and must not require any Jira API call at all."""
+
+    async def fake_generate_with_tools_jira(query: str, tool_schemas: list[dict]):
+        return [{"name": "propose_jira_ticket", "args": {
+            "summary": "Fix login page typo",
+            "description": "The login page has a typo in the welcome message.",
+        }}]
+
+    async def fail_if_called(*args, **kwargs):
+        raise AssertionError("must not call Jira API after cancellation")
+
+    monkeypatch.setattr("app.routers.chat.generate_with_tools", fake_generate_with_tools_jira)
+    monkeypatch.setattr("httpx.AsyncClient.post", fail_if_called)
+    monkeypatch.setattr("httpx.AsyncClient.get", fail_if_called)
+
+    token = register_and_login(client, "jiracanceller@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    propose_resp = client.post(
+        "/api/v1/chat",
+        json={"query": "create a jira ticket to fix the login page typo"},
+        headers=headers,
+    )
+    conversation_id = propose_resp.json()["conversation_id"]
+
+    cancel_resp = client.post(
+        "/api/v1/chat",
+        json={"query": "no", "conversation_id": conversation_id},
+        headers=headers,
+    )
+    assert cancel_resp.status_code == 200
+    data = cancel_resp.json()
+    assert "won't create" in data["answer"].lower() or "not create" in data["answer"].lower()
+
+
+@pytest.mark.asyncio
+async def test_chat_pending_action_is_isolated_per_conversation(client, monkeypatch, db_session):
+    """A pending action in one conversation must NOT bleed into a different
+    conversation for the same user — each chat's memory is independent."""
+
+    async def fake_generate_with_tools_jira(query: str, tool_schemas: list[dict]):
+        if "jira ticket" in query.lower():
+            return [{"name": "propose_jira_ticket", "args": {
+                "summary": "Fix login page typo",
+                "description": "Typo in the welcome message.",
+            }}]
+        return None
+
+    monkeypatch.setattr("app.routers.chat.generate_with_tools", fake_generate_with_tools_jira)
+
+    token = register_and_login(client, "jiraisolation@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    client.post(
+        "/api/v1/chat",
+        json={"query": "create a jira ticket to fix the login page typo"},
+        headers=headers,
+    )
+
+    # A brand new conversation (different/omitted conversation_id) saying
+    # "yes" has nothing pending to confirm, so it must be treated as an
+    # ordinary new message, not as confirming the other chat's ticket.
+    other_resp = client.post(
+        "/api/v1/chat",
+        json={"query": "yes"},
+        headers=headers,
+    )
+    assert other_resp.status_code == 200
+    assert other_resp.json()["source"] != "jira"
+
+
+@pytest.mark.asyncio
+async def test_chat_slack_message_proposal_requires_confirmation_before_sending(client, monkeypatch, db_session):
+    """Asking to send a Slack message must only PROPOSE it first — nothing
+    actually sent yet — and the answer must not claim otherwise."""
+
+    async def fake_generate_with_tools_slack(query: str, tool_schemas: list[dict]):
+        return [{"name": "propose_slack_message", "args": {
+            "channel": "general",
+            "text": "Standup moved to 10am tomorrow.",
+        }}]
+
+    monkeypatch.setattr("app.routers.chat.generate_with_tools", fake_generate_with_tools_slack)
+
+    token = register_and_login(client, "slackproposer@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = client.post(
+        "/api/v1/chat",
+        json={"query": "send a slack message to general about standup moving to 10am"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["source"] == "slack"
+    answer_lower = data["answer"].lower()
+    assert "standup" in answer_lower
+    for false_claim in ("message sent", "has been sent", "sent the message"):
+        assert false_claim not in answer_lower
+
+
+@pytest.mark.asyncio
+async def test_chat_slack_message_sent_after_user_confirms_in_next_message(client, monkeypatch, db_session):
+    """End-to-end: propose -> user replies 'yes' in a SEPARATE chat message ->
+    the message actually gets sent, without resending any conversation
+    history — the pending action is looked up purely by conversation_id."""
+
+    async def fake_generate_with_tools_slack(query: str, tool_schemas: list[dict]):
+        return [{"name": "propose_slack_message", "args": {
+            "channel": "general",
+            "text": "Standup moved to 10am tomorrow.",
+        }}]
+
+    async def mock_get(self_or_client, url, *args, **kwargs):
+        class MockGetResponse:
+            status_code = 200
+
+            def raise_for_status(self_inner):
+                pass
+
+            def json(self_inner):
+                return {"ok": True, "channels": [{"id": "C222", "name": "general"}]}
+        return MockGetResponse()
+
+    async def mock_post(self_or_client, url, *args, **kwargs):
+        class MockPostResponse:
+            def json(self_inner):
+                return {"ok": True, "channel": "C222", "ts": "12345.6789"}
+        return MockPostResponse()
+
+    async def fake_get_decrypted_token(*args, **kwargs):
+        return "mock-write-token"
+
+    monkeypatch.setattr("app.routers.chat.generate_with_tools", fake_generate_with_tools_slack)
+    monkeypatch.setattr("app.services.slack_write_service.get_decrypted_token", fake_get_decrypted_token)
+    monkeypatch.setattr("httpx.AsyncClient.get", mock_get)
+    monkeypatch.setattr("httpx.AsyncClient.post", mock_post)
+
+    token = register_and_login(client, "slackconfirmer@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    propose_resp = client.post(
+        "/api/v1/chat",
+        json={"query": "send a slack message to general about standup moving to 10am"},
+        headers=headers,
+    )
+    assert propose_resp.status_code == 200
+    conversation_id = propose_resp.json()["conversation_id"]
+
+    confirm_resp = client.post(
+        "/api/v1/chat",
+        json={"query": "yes", "conversation_id": conversation_id},
+        headers=headers,
+    )
+    assert confirm_resp.status_code == 200
+    data = confirm_resp.json()
+    assert data["source"] == "slack"
+    assert "general" in data["answer"].lower()
+
+
+@pytest.mark.asyncio
+async def test_chat_slack_message_proposal_cancelled_when_user_says_no(client, monkeypatch, db_session):
+    """Replying 'no' to a pending proposal must cancel it, not send anything,
+    and must not require any Slack API call at all."""
+
+    async def fake_generate_with_tools_slack(query: str, tool_schemas: list[dict]):
+        return [{"name": "propose_slack_message", "args": {
+            "channel": "general",
+            "text": "Standup moved to 10am tomorrow.",
+        }}]
+
+    async def fail_if_called(*args, **kwargs):
+        raise AssertionError("must not call Slack API after cancellation")
+
+    monkeypatch.setattr("app.routers.chat.generate_with_tools", fake_generate_with_tools_slack)
+    monkeypatch.setattr("httpx.AsyncClient.post", fail_if_called)
+    monkeypatch.setattr("httpx.AsyncClient.get", fail_if_called)
+
+    token = register_and_login(client, "slackcanceller@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    propose_resp = client.post(
+        "/api/v1/chat",
+        json={"query": "send a slack message to general about standup moving to 10am"},
+        headers=headers,
+    )
+    conversation_id = propose_resp.json()["conversation_id"]
+
+    cancel_resp = client.post(
+        "/api/v1/chat",
+        json={"query": "no", "conversation_id": conversation_id},
+        headers=headers,
+    )
+    assert cancel_resp.status_code == 200
+    data = cancel_resp.json()
+    assert "won't send" in data["answer"].lower() or "not send" in data["answer"].lower()
+
+
+@pytest.mark.asyncio
 async def test_chat_priority_overview_not_triggered_by_single_app_question(client, db_session):
     """A narrow, single-app question must still route to that app's own tool,
     not the cross-cutting overview — the fake router only returns

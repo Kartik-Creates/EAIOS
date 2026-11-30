@@ -181,6 +181,22 @@ _TOOL_RESPONSE_PROMPT = (
     "never \"sent\". If the block is [EMAIL DRAFT STATUS] describing a failure "
     "instead, clearly explain what went wrong (e.g. not connected with the "
     "right permission, invalid address) — don't claim a draft was created.\n"
+    "- A block labeled [JIRA TICKET PROPOSED — NOT CREATED] means NOTHING has "
+    "been created yet — only show the user the proposed summary/description "
+    "and clearly ask them to reply with something like \"yes\" to confirm or "
+    "\"no\" to cancel. NEVER say the ticket was created or exists yet. A "
+    "block labeled [JIRA TICKET CREATED] means the ticket now genuinely "
+    "exists in Jira (after the user already confirmed) — state its issue key "
+    "clearly. If instead it's [JIRA TICKET STATUS] describing a failure, "
+    "explain what went wrong — don't claim a ticket was created.\n"
+    "- A block labeled [SLACK MESSAGE PROPOSED — NOT SENT] means NOTHING has "
+    "been sent yet — only show the user the proposed channel/message and "
+    "clearly ask them to reply with something like \"yes\" to confirm or "
+    "\"no\" to cancel. NEVER say the message was sent yet. A block labeled "
+    "[SLACK MESSAGE SENT] means the message now genuinely was posted to "
+    "Slack (after the user already confirmed) — confirm the channel and "
+    "what was sent. If instead it's [SLACK MESSAGE STATUS] describing a "
+    "failure, explain what went wrong — don't claim a message was sent.\n"
     "- Gmail data may still include promotional, onboarding, account-verification, "
     "gamification ('you've unlocked...'), or job-alert/newsletter-style emails "
     "even after filtering — these are NOT priorities just because they're recent "
@@ -398,9 +414,9 @@ def _generate_with_tools_gemini(
         except Exception as exc:
             if model_name != "gemini-3.6-flash":
                 logger.warning(
-                    "Gemini tool-calling failed with %s, retrying with gemini-3.6-flash: %s",
-                    model_name,
-                    exc,
+                    "Gemini tool-calling failed with %s (%s: %s), retrying with "
+                    "gemini-3.6-flash",
+                    model_name, type(exc).__name__, exc,
                 )
                 model_name = "gemini-3.6-flash"
                 response = client.models.generate_content(
@@ -453,6 +469,16 @@ def _generate_with_tools_gemini(
     except Exception as exc:
         if isinstance(exc, LLMServiceError):
             raise
-        logger.warning("Gemini tool-calling failed, will fall back to RAG: %s", exc)
+        # Falling through to RAG here is silent to the user — a query that
+        # should have matched a tool (e.g. "what's my latest email") instead
+        # quietly becomes a document search that reports "not found", which
+        # looks like a routing bug rather than an upstream failure. Logging
+        # the exception type/message (not just its string form) and the
+        # query that triggered it makes that distinction visible in Render
+        # logs after the fact, without changing the fallback behavior itself.
+        logger.warning(
+            "Gemini tool-calling failed (%s: %s) for query=%r — falling back to RAG",
+            type(exc).__name__, exc, query,
+        )
         return None  # type: ignore[return-value]
 

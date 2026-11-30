@@ -59,6 +59,7 @@ async def create_gmail_draft(db: AsyncSession, user: User, to: str, subject: str
     # reason instead of a confusing 403 from Google (or worse, silently
     # using some other Google-scoped token that also can't compose).
     token = await get_decrypted_token(db, user.id, ["gmail"], required_scope_keyword="compose")
+    logger.warning("DEBUG draft_email: user_id=%s token_found=%s", user.id, bool(token))  # TEMP DEBUG — remove after diagnosis
     if not token:
         return EmailDraftResult(
             connected=False, success=False, to=to, subject=subject,
@@ -115,6 +116,10 @@ async def create_gmail_draft(db: AsyncSession, user: User, to: str, subject: str
         )
 
     draft_id = resp.json().get("id")
+    logger.warning(  # TEMP DEBUG — remove after diagnosis
+        "DEBUG draft_email: user_id=%s draft_id=%s status=%s",
+        user.id, draft_id, resp.status_code,
+    )
     logger.info("Gmail draft created for user_id %s: draft_id=%s", user.id, draft_id)
     return EmailDraftResult(
         connected=True, success=True, to=to, subject=subject, body=body, draft_id=draft_id,

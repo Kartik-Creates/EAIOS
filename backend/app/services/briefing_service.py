@@ -1,4 +1,4 @@
-"""Daily Briefing Agent Services & Live Tool Integration Functions.
+git"""Daily Briefing Agent Services & Live Tool Integration Functions.
 
 Implements shared base pattern for Jira, Calendar, Gmail, and GitHub briefing sources,
 plus parallel orchestration.
@@ -29,9 +29,26 @@ from app.services.llm_service import generate_completion
 
 logger = logging.getLogger("eaios.briefing")
 
-# Serialize token reads/refreshes so concurrent briefing connectors (asyncio.gather)
-# never share an AsyncSession unsafely, and so Google/Jira refresh is not raced.
-_token_refresh_lock = asyncio.Lock()
+# Serialize token reads/refreshes so concurrent requests for the SAME
+# user+provider(s) never race a refresh against each other. Keyed per
+# (user_id, providers) rather than one global lock: unrelated users, or the
+# same user's unrelated providers (e.g. a get_priority_overview fan-out
+# across Gmail/Jira/GitHub/Slack), must not serialize behind each other —
+# that previously turned a single chat request's briefing fan-out into up
+# to 6 sequential lock acquisitions, and unrelated users' requests into a
+# queue behind one shared lock.
+_token_refresh_locks: dict[tuple[str, tuple[str, ...]], asyncio.Lock] = {}
+_token_refresh_locks_guard = asyncio.Lock()
+
+
+async def _get_token_refresh_lock(user_id: str, providers: list[str]) -> asyncio.Lock:
+    key = (user_id, tuple(sorted(providers)))
+    async with _token_refresh_locks_guard:
+        lock = _token_refresh_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            _token_refresh_locks[key] = lock
+        return lock
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -130,7 +147,8 @@ async def get_decrypted_token(
     rather than being handed to an API request that's guaranteed to fail
     with a confusing permissions error.
     """
-    async with _token_refresh_lock:
+    lock = await _get_token_refresh_lock(user_id, providers)
+    async with lock:
         return await _get_decrypted_token_unlocked(
             db, user_id, providers, force_refresh=force_refresh,
             required_scope_keyword=required_scope_keyword,
@@ -151,6 +169,11 @@ async def _get_decrypted_token_unlocked(
         return None
 
     if required_scope_keyword:
+        logger.warning(  # TEMP DEBUG — remove after diagnosis
+            "DEBUG scope check: user_id=%s providers=%s required=%s candidate_rows=%s",
+            user_id, providers, required_scope_keyword,
+            [(r.provider, r.scopes) for r in rows],
+        )
         scoped_rows = [
             r for r in rows
             if required_scope_keyword.lower() in (r.scopes or "").lower()
