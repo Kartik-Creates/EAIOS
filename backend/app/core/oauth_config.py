@@ -39,7 +39,12 @@ PROVIDERS = {
     "slack": {
         "auth_url": "https://slack.com/oauth/v2/authorize",
         "token_url": "https://slack.com/api/oauth.v2.access",
-        "scope": "channels:read channels:history",
+        # chat:write added so chat can send Slack messages (with explicit
+        # user confirmation first — see pending_action_service.py). Existing
+        # users who connected before this change must disconnect/reconnect
+        # Slack to pick up the new permission; stored tokens can't be
+        # silently upgraded.
+        "scope": "channels:read channels:history chat:write",
         "get_client_id": lambda: settings.SLACK_CLIENT_ID,
         "get_client_secret": lambda: settings.SLACK_CLIENT_SECRET,
         "extra_params": {},
@@ -47,7 +52,12 @@ PROVIDERS = {
     "jira": {
         "auth_url": "https://auth.atlassian.com/authorize",
         "token_url": "https://auth.atlassian.com/oauth/token",
-        "scope": "read:jira-work read:jira-user offline_access",
+        # write:jira-work added so chat can create tickets (with explicit
+        # user confirmation first — see pending_action_service.py). Existing
+        # users who connected before this change must disconnect/reconnect
+        # Jira to pick up the new permission; stored tokens can't be
+        # silently upgraded.
+        "scope": "read:jira-work write:jira-work read:jira-user offline_access",
         "get_client_id": lambda: settings.JIRA_CLIENT_ID,
         "get_client_secret": lambda: settings.JIRA_CLIENT_SECRET,
         "extra_params": {"audience": "api.atlassian.com", "prompt": "consent"},

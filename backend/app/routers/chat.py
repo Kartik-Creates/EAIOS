@@ -19,12 +19,24 @@ from app.models.chat_message import ChatMessage
 from app.models.unanswered_query import UnansweredQuery
 from app.models.user import User
 from app.schemas.chat import ChatRequest, ChatResponse, Citation
-from app.services.chat_tools import TOOL_SCHEMAS, dispatch_tool_call
+from app.services.chat_tools import (
+    TOOL_SCHEMAS,
+    _format_jira_issue_result,
+    _format_slack_message_result,
+    dispatch_tool_call,
+)
+from app.services.jira_write_service import create_jira_issue
+from app.services.slack_write_service import send_slack_message
 from app.services.llm_service import (
     generate_answer,
     generate_greeting,
     generate_tool_response,
     generate_with_tools,
+)
+from app.services.pending_action_service import (
+    classify_confirmation,
+    get_pending_action,
+    resolve_pending_action,
 )
 from app.services.retrieval_service import (
     confidence_from_distance,
@@ -117,6 +129,63 @@ async def chat(
     ))
     await db.commit()
 
+    # ── Step 0: Pending-action check (narrow, per-conversation memory) ──
+    # Looks only for one specific thing: a write action proposed earlier in
+    # THIS conversation that's still waiting on a yes/no. This is a cheap,
+    # id-keyed DB lookup — no conversation history is read or resent to the
+    # LLM. A conversation with nothing pending (including every new chat)
+    # falls straight through to the normal flow below untouched.
+    pending = await get_pending_action(db, conversation_id)
+    if pending:
+        decision = classify_confirmation(body.query)
+        if decision == "confirm":
+            await resolve_pending_action(db, pending, "confirmed")
+            if pending.action_type == "create_jira_ticket":
+                result = await create_jira_issue(
+                    db, current_user,
+                    pending.payload.get("summary", ""),
+                    pending.payload.get("description", ""),
+                )
+                answer = await generate_tool_response(body.query, _format_jira_issue_result(result))
+                logger.info(
+                    "chat_pending_action_confirmed user_id=%s conversation_id=%s type=%s success=%s",
+                    current_user.id, conversation_id, pending.action_type, result.success,
+                )
+                return ChatResponse(
+                    answer=answer, confidence=0.0, citations=[],
+                    conversation_id=conversation_id, flagged_for_review=False, source="jira",
+                )
+            if pending.action_type == "send_slack_message":
+                slack_result = await send_slack_message(
+                    db, current_user,
+                    pending.payload.get("channel", ""),
+                    pending.payload.get("text", ""),
+                )
+                answer = await generate_tool_response(body.query, _format_slack_message_result(slack_result))
+                logger.info(
+                    "chat_pending_action_confirmed user_id=%s conversation_id=%s type=%s success=%s",
+                    current_user.id, conversation_id, pending.action_type, slack_result.success,
+                )
+                return ChatResponse(
+                    answer=answer, confidence=0.0, citations=[],
+                    conversation_id=conversation_id, flagged_for_review=False, source="slack",
+                )
+        elif decision == "cancel":
+            await resolve_pending_action(db, pending, "cancelled")
+            logger.info(
+                "chat_pending_action_cancelled user_id=%s conversation_id=%s type=%s",
+                current_user.id, conversation_id, pending.action_type,
+            )
+            cancel_verb = "send that" if pending.action_type == "send_slack_message" else "create that"
+            return ChatResponse(
+                answer=f"No problem — I won't {cancel_verb}. Let me know if you'd like anything else.",
+                confidence=0.0, citations=[], conversation_id=conversation_id,
+                flagged_for_review=False, source="none",
+            )
+        # Any other message is treated as a new, unrelated question — the
+        # pending action is simply left in place (not cleared) in case the
+        # user answers it a message later instead.
+
     # ── Step 1: Greeting heuristic (fast path, no RAG or tools) ─────
     if _is_greeting(body.query):
         try:
@@ -138,7 +207,11 @@ async def chat(
     try:
         tool_decision = await generate_with_tools(body.query, TOOL_SCHEMAS)
     except Exception as exc:
-        logger.warning("Tool-calling LLM failed, falling through to RAG: %s", exc)
+        logger.warning(
+            "Tool-calling LLM failed (%s: %s) for conversation_id=%s query=%r — "
+            "falling through to RAG",
+            type(exc).__name__, exc, conversation_id, body.query,
+        )
         tool_decision = None
 
     # If model requested tool calls, execute them
@@ -153,7 +226,8 @@ async def chat(
             query_for_tool = tool_args.get("query", body.query)
 
             result_text, tool_source, chunks = await dispatch_tool_call(
-                tool_name, db, current_user, query_for_tool, tool_args=tool_args,
+                tool_name, db, current_user, query_for_tool,
+                tool_args=tool_args, conversation_id=conversation_id,
             )
             all_results.append(result_text)
             all_chunks.extend(chunks)

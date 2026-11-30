@@ -7,6 +7,7 @@ from app.models.meeting import Meeting
 from app.models.meeting_summary import MeetingSummary
 from app.models.notification import UserNotification
 from app.models.oauth_token import OAuthToken
+from app.models.pending_action import PendingAction
 from app.models.unanswered_query import UnansweredQuery
 from app.models.user import User
 from app.models.workflow import (
@@ -30,6 +31,7 @@ __all__ = [
     "Meeting",
     "MeetingSummary",
     "OAuthToken",
+    "PendingAction",
     "UnansweredQuery",
     "User",
     "UserNotification",

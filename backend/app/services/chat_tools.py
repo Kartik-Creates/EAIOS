@@ -21,6 +21,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.user import User
 from app.schemas.briefing import SourceResult
 from app.services.email_draft_service import EmailDraftResult, create_gmail_draft
+from app.services.jira_write_service import JiraIssueResult
+from app.services.pending_action_service import save_pending_action
+from app.services.slack_write_service import SlackMessageResult
 from app.services.retrieval_service import (
     RetrievedChunk,
     excerpt,
@@ -188,6 +191,58 @@ TOOL_SCHEMAS = [
             "required": ["to", "subject"],
         },
     },
+    {
+        "name": "propose_jira_ticket",
+        "description": (
+            "Propose creating a new Jira ticket for the user. This does NOT "
+            "create anything yet — it only shows the user a draft summary "
+            "and description and asks them to confirm. The ticket is only "
+            "actually created after the user replies yes/confirm in their "
+            "next message. Use this when the user asks you to create, file, "
+            "open, or log a Jira ticket/issue/task. Always propose first; "
+            "never claim a ticket was created from this tool alone."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "summary": {
+                    "type": "string",
+                    "description": "A short, specific ticket title/summary.",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "A one-or-two sentence description of the ticket, inferred from what the user asked for.",
+                },
+            },
+            "required": ["summary", "description"],
+        },
+    },
+    {
+        "name": "propose_slack_message",
+        "description": (
+            "Propose sending a new Slack message to a channel for the user. "
+            "This does NOT send anything yet — it only shows the user a "
+            "draft message and asks them to confirm. The message is only "
+            "actually sent after the user replies yes/confirm in their next "
+            "message. Use this when the user asks you to send, post, or "
+            "message a Slack channel. Always propose first; never claim a "
+            "message was sent from this tool alone."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "channel": {
+                    "type": "string",
+                    "description": "The Slack channel name to send to (e.g. 'general', without or with a leading #).",
+                },
+                "text": {
+                    "type": "string",
+                    "description": "The message text to send, written based on what the user asked for.",
+                },
+            },
+            "required": ["channel", "text"],
+        },
+    },
 ]
 
 # Map tool names to their source labels for the ChatResponse.source field
@@ -205,6 +260,8 @@ TOOL_SOURCE_MAP = {
     "get_drive_briefing": "google_drive",
     "get_slack_briefing": "slack",
     "draft_email": "gmail",
+    "propose_jira_ticket": "jira",
+    "propose_slack_message": "slack",
 }
 
 # The 6 connector-registry names get_priority_overview fans out to. Kept as a
@@ -303,12 +360,74 @@ def _format_email_draft_result(result: EmailDraftResult) -> str:
     )
 
 
+def _format_jira_proposal(summary: str, description: str) -> str:
+    """Format a not-yet-created Jira ticket proposal as a data block.
+
+    Explicit that nothing has been created — the pending action is what
+    actually gets created, and only after the user replies with a
+    confirmation on their next message (see pending_action_service.py).
+    """
+    return (
+        "[JIRA TICKET PROPOSED — NOT CREATED] A ticket has been drafted but "
+        "NOT created yet. Tell the user what you're proposing and ask them "
+        "to confirm (e.g. reply 'yes') before it's actually created, or say "
+        "'no' to cancel.\n"
+        f"Summary: {summary}\n"
+        f"Description: {description}"
+    )
+
+
+def _format_jira_issue_result(result: JiraIssueResult) -> str:
+    """Format the outcome of actually creating a Jira issue, after confirmation."""
+    if not result.connected:
+        return f"[JIRA TICKET STATUS] Could not create the ticket — {result.error}"
+    if not result.success:
+        return f"[JIRA TICKET STATUS] Attempted to create the ticket but it failed: {result.error}"
+    return (
+        "[JIRA TICKET CREATED]\n"
+        f"Issue key: {result.issue_key}\n"
+        f"Summary: {result.summary}\n"
+        + (f"Link: {result.url}" if result.url else "")
+    )
+
+
+def _format_slack_proposal(channel: str, text: str) -> str:
+    """Format a not-yet-sent Slack message proposal as a data block.
+
+    Explicit that nothing has been sent — the pending action is what
+    actually gets sent, and only after the user replies with a confirmation
+    on their next message (see pending_action_service.py).
+    """
+    return (
+        "[SLACK MESSAGE PROPOSED — NOT SENT] A message has been drafted but "
+        "NOT sent yet. Tell the user what you're proposing and ask them to "
+        "confirm (e.g. reply 'yes') before it's actually sent, or say 'no' "
+        "to cancel.\n"
+        f"Channel: #{channel.lstrip('#')}\n"
+        f"Message: {text}"
+    )
+
+
+def _format_slack_message_result(result: SlackMessageResult) -> str:
+    """Format the outcome of actually sending a Slack message, after confirmation."""
+    if not result.connected:
+        return f"[SLACK MESSAGE STATUS] Could not send the message — {result.error}"
+    if not result.success:
+        return f"[SLACK MESSAGE STATUS] Attempted to send the message but it failed: {result.error}"
+    return (
+        "[SLACK MESSAGE SENT]\n"
+        f"Channel: #{result.channel.lstrip('#')}\n"
+        f"Message: {result.text}"
+    )
+
+
 async def dispatch_tool_call(
     tool_name: str,
     db: AsyncSession,
     user: User,
     query: str,
     tool_args: dict | None = None,
+    conversation_id: str | None = None,
 ) -> tuple[str, str, list[RetrievedChunk]]:
     """Execute a tool call and return (formatted_result_text, source_label, chunks).
 
@@ -317,6 +436,8 @@ async def dispatch_tool_call(
     argument dict the model supplied for tools that need more than the
     single free-text `query` string (e.g. draft_email's `to`/`subject`) —
     optional and defaults to None so every existing caller/tool is unaffected.
+    `conversation_id` is only needed by tools that propose a pending action
+    (e.g. propose_jira_ticket) — also optional and unused by everything else.
     """
     from app.connectors.registry import connector_registry
 
@@ -341,6 +462,36 @@ async def dispatch_tool_call(
             user.id, result.connected, result.success,
         )
         return formatted, "gmail", []
+
+    if tool_name == "propose_jira_ticket":
+        summary = tool_args.get("summary", "").strip()
+        description = tool_args.get("description", "").strip()
+        if summary and conversation_id:
+            await save_pending_action(
+                db, user, conversation_id, "create_jira_ticket",
+                {"summary": summary, "description": description},
+            )
+        formatted = _format_jira_proposal(summary, description)
+        logger.info(
+            "tool_dispatch tool=propose_jira_ticket user_id=%s conversation_id=%s",
+            user.id, conversation_id,
+        )
+        return formatted, "jira", []
+
+    if tool_name == "propose_slack_message":
+        channel = tool_args.get("channel", "").strip()
+        text = tool_args.get("text", "").strip()
+        if channel and text and conversation_id:
+            await save_pending_action(
+                db, user, conversation_id, "send_slack_message",
+                {"channel": channel, "text": text},
+            )
+        formatted = _format_slack_proposal(channel, text)
+        logger.info(
+            "tool_dispatch tool=propose_slack_message user_id=%s conversation_id=%s",
+            user.id, conversation_id,
+        )
+        return formatted, "slack", []
 
     source = TOOL_SOURCE_MAP.get(tool_name, "none")
 
