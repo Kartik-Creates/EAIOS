@@ -1,4 +1,4 @@
-git"""Daily Briefing Agent Services & Live Tool Integration Functions.
+"""Daily Briefing Agent Services & Live Tool Integration Functions.
 
 Implements shared base pattern for Jira, Calendar, Gmail, and GitHub briefing sources,
 plus parallel orchestration.
