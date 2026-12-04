@@ -60,7 +60,10 @@ TOOL_SCHEMAS = [
         "description": (
             "Retrieve the user's email inbox status from Gmail. Use this tool when "
             "the user asks about their emails, unread messages, latest email, inbox, "
-            "email subjects, or anything related to their Gmail account."
+            "email subjects, whether their Gmail/email is connected or linked, or "
+            "anything related to their Gmail account — this tool itself reports "
+            "whether Gmail is connected, so it answers connection-status questions "
+            "too, not just content questions."
         ),
         "parameters": {
             "type": "object",
@@ -73,8 +76,10 @@ TOOL_SCHEMAS = [
         "description": (
             "Retrieve the user's Jira tickets and issues. Use this tool when the "
             "user asks about their Jira tickets, open issues, most urgent ticket, "
-            "task status, sprint items, or anything related to their Jira project "
-            "management board."
+            "task status, sprint items, whether Jira is connected or linked, or "
+            "anything related to their Jira project management board — this tool "
+            "itself reports whether Jira is connected, so it answers "
+            "connection-status questions too, not just content questions."
         ),
         "parameters": {
             "type": "object",
@@ -87,8 +92,10 @@ TOOL_SCHEMAS = [
         "description": (
             "Retrieve the user's GitHub activity and repository information. Use "
             "this tool when the user asks about their GitHub commits, pull requests, "
-            "code reviews, pending reviews, open PRs, issues, repositories, or "
-            "anything related to their GitHub account."
+            "code reviews, pending reviews, open PRs, issues, repositories, whether "
+            "GitHub is connected or linked, or anything related to their GitHub "
+            "account — this tool itself reports whether GitHub is connected, so it "
+            "answers connection-status questions too, not just content questions."
         ),
         "parameters": {
             "type": "object",
@@ -102,8 +109,10 @@ TOOL_SCHEMAS = [
             "Retrieve the user's Google Calendar events and schedule, covering "
             "recent past days plus the next two weeks. Use this tool when the "
             "user asks about their meetings, schedule, calendar events, "
-            "upcoming or recent meetings, or anything related to their "
-            "Google Calendar."
+            "upcoming or recent meetings, whether their calendar is connected "
+            "or linked, or anything related to their Google Calendar — this "
+            "tool itself reports whether Calendar is connected, so it answers "
+            "connection-status questions too, not just content questions."
         ),
         "parameters": {
             "type": "object",
@@ -136,9 +145,12 @@ TOOL_SCHEMAS = [
         "description": (
             "List the user's most recently modified files in their own Google "
             "Drive. Use this tool when the user asks what files they have in "
-            "Drive, their recent Drive documents, or anything about files stored "
-            "in their personal Google Drive. Do NOT use this for company policy "
-            "or knowledge-base questions — use search_company_documents for those."
+            "Drive, their recent Drive documents, whether Drive is connected or "
+            "linked, or anything about files stored in their personal Google "
+            "Drive — this tool itself reports whether Drive is connected, so it "
+            "answers connection-status questions too, not just content questions. "
+            "Do NOT use this for company policy or knowledge-base questions — use "
+            "search_company_documents for those."
         ),
         "parameters": {
             "type": "object",
@@ -151,7 +163,10 @@ TOOL_SCHEMAS = [
         "description": (
             "Retrieve recent messages from the user's Slack channels. Use this "
             "tool when the user asks about their Slack messages, channels, "
-            "threads, or anything related to their Slack workspace."
+            "threads, whether Slack is connected or linked, or anything related "
+            "to their Slack workspace — this tool itself reports whether Slack "
+            "is connected, so it answers connection-status questions too, not "
+            "just content questions."
         ),
         "parameters": {
             "type": "object",
