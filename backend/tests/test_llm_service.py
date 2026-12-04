@@ -148,6 +148,88 @@ async def test_generate_completion_gemini_raises_if_fallback_also_fails(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_generate_completion_gemini_retries_once_on_rate_limit_when_already_current_model(monkeypatch):
+    """When GEMINI_MODEL is already the current model (gemini-4-hydrogen, not
+    a retired name), the retired-name fallback branch can't fire — but a
+    429/quota-shaped failure is transient and worth one same-model retry
+    instead of failing immediately on the first hiccup."""
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = "Answer after the rate limit cleared."
+    mock_client.models.generate_content.side_effect = [
+        RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded"),
+        mock_response,
+    ]
+
+    mock_genai_module = MagicMock()
+    mock_genai_module.Client.return_value = mock_client
+    monkeypatch.setattr("google.genai.Client", mock_genai_module.Client)
+
+    res = await generate_completion("What is our leave policy?")
+    assert res == "Answer after the rate limit cleared."
+    assert mock_client.models.generate_content.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_generate_completion_gemini_retries_once_on_503_overload(monkeypatch):
+    """A 503 'model is currently experiencing high demand' error — confirmed
+    real for gemini-4-hydrogen via a live API call during debugging — is as
+    transient as a 429 and deserves the same one-retry treatment."""
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = "Answer after the overload cleared."
+    mock_client.models.generate_content.side_effect = [
+        RuntimeError(
+            "ServerError: 503 UNAVAILABLE. {'error': {'code': 503, 'message': "
+            "'This model is currently experiencing high demand. Spikes in "
+            "demand are usually temporary. Please try again later.', "
+            "'status': 'UNAVAILABLE'}}"
+        ),
+        mock_response,
+    ]
+
+    mock_genai_module = MagicMock()
+    mock_genai_module.Client.return_value = mock_client
+    monkeypatch.setattr("google.genai.Client", mock_genai_module.Client)
+
+    res = await generate_completion("What is our leave policy?")
+    assert res == "Answer after the overload cleared."
+    assert mock_client.models.generate_content.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_generate_completion_gemini_no_retry_on_non_rate_limit_when_already_current_model(monkeypatch):
+    """A non-rate-limit failure on the current model (e.g. a genuinely
+    invalid model name or bad key) is NOT worth retrying — it would fail
+    identically again, so it should raise immediately with exactly 1 call,
+    not waste a second API call on a failure that can't recover."""
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-4-hydrogen")
+
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = RuntimeError("404 NOT_FOUND: model not found")
+
+    mock_genai_module = MagicMock()
+    mock_genai_module.Client.return_value = mock_client
+    monkeypatch.setattr("google.genai.Client", mock_genai_module.Client)
+
+    with pytest.raises(LLMServiceError):
+        await generate_completion("What is our leave policy?")
+    assert mock_client.models.generate_content.call_count == 1
+
+
+@pytest.mark.asyncio
 async def test_generate_completion_gemini_missing_key_raises_error(monkeypatch):
     """When LLM_PROVIDER='gemini' but GEMINI_API_KEY is empty, a clean LLMServiceError is raised."""
     monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")

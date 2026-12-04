@@ -773,6 +773,95 @@ async def test_chat_disconnected_integration_guidance(client, monkeypatch, db_se
 
 
 @pytest.mark.asyncio
+async def test_chat_connection_status_question_answered_without_any_llm_call(client, monkeypatch, db_session):
+    """'Is my gmail connected' has one factual answer already in the DB — it
+    must be answered directly from the connector's chat_fn, with ZERO calls
+    to generate_with_tools/generate_tool_response, so this question is
+    immune to Gemini being rate-limited or otherwise unavailable."""
+    async def mock_get_gmail_connected(db, user):
+        return SourceResult(source="gmail", connected=True, items=[])
+
+    monkeypatch.setattr("app.services.briefing_service.get_gmail_recent", mock_get_gmail_connected)
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("generate_with_tools must not be called for a connection-status question")
+
+    monkeypatch.setattr("app.routers.chat.generate_with_tools", fail_if_called)
+
+    token = register_and_login(client, "connstatususer@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = client.post(
+        "/api/v1/chat",
+        json={"query": "is my gmail connected"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["source"] == "gmail"
+    assert data["flagged_for_review"] is False
+    assert "connected" in data["answer"].lower()
+    assert "yes" in data["answer"].lower()
+
+
+@pytest.mark.asyncio
+async def test_chat_connection_status_question_reports_not_connected(client, monkeypatch, db_session):
+    """Same fast path, but the app genuinely isn't connected — must say so
+    accurately rather than assuming/defaulting to 'connected'."""
+    async def mock_get_slack_disconnected(db, user):
+        return SourceResult(source="slack", connected=False, items=[])
+
+    monkeypatch.setattr("app.services.briefing_service.get_slack_briefing", mock_get_slack_disconnected)
+
+    token = register_and_login(client, "slackstatususer@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = client.post(
+        "/api/v1/chat",
+        json={"query": "is slack connected?"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["source"] == "slack"
+    assert "not connected" in data["answer"].lower() or "no" in data["answer"].lower()
+
+
+@pytest.mark.asyncio
+async def test_chat_content_question_not_misrouted_to_connection_status(client, monkeypatch, db_session):
+    """A real content question that happens to contain the word 'connected'
+    (e.g. 'show me my connected jira tickets') must still go through the
+    normal tool-calling flow, not the connection-status fast path — the
+    fast path requires actual connection-status PHRASING, not just the
+    word appearing anywhere in the query."""
+    monkeypatch.setattr("app.routers.chat.generate_with_tools", fake_generate_with_tools)
+
+    async def mock_get_jira_briefing(db, user):
+        return SourceResult(
+            source="jira", connected=True,
+            items=[BriefingItem(
+                source="jira", title="Fix login bug",
+                detail="Status: In Progress", priority_hint="today",
+            )],
+        )
+
+    monkeypatch.setattr("app.services.briefing_service.get_jira_recent", mock_get_jira_briefing)
+
+    token = register_and_login(client, "contentuser@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = client.post(
+        "/api/v1/chat",
+        json={"query": "show me my connected jira tickets"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["source"] == "jira"
+    assert "Fix login bug" in data["answer"]
+
+
+@pytest.mark.asyncio
 async def test_chat_cross_user_token_isolation(client, db_session):
     """User B asking about emails must NOT access User A's Gmail token."""
     user_a = User(

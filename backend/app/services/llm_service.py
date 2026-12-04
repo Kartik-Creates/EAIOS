@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 
 import httpx
 
@@ -11,6 +12,21 @@ logger = logging.getLogger("eaios.llm")
 
 class LLMServiceError(RuntimeError):
     """Raised when the active LLM provider (Ollama or Gemini) is unreachable or returns an error."""
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """True if `exc` looks like a transient, server-side Gemini failure that
+    is worth one same-model retry: 429/RESOURCE_EXHAUSTED (quota) or
+    503/UNAVAILABLE ("model is currently experiencing high demand" — Google
+    rejecting the request due to its own capacity, confirmed as a real,
+    reproducible failure mode for gemini-4-hydrogen specifically). As
+    opposed to a permanent failure like an invalid model name or bad API
+    key, both of these clear within seconds on Google's end."""
+    text = str(exc).lower()
+    return (
+        "429" in text or "resource_exhausted" in text or "rate limit" in text or "quota" in text
+        or "503" in text or "unavailable" in text or "high demand" in text
+    )
 
 
 _SYSTEM_PROMPT = (
@@ -91,6 +107,23 @@ def _generate_gemini_completion(prompt: str) -> str:
                     exc,
                 )
                 model_name = "gemini-4-hydrogen"
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                )
+            elif _is_rate_limit_error(exc):
+                # Already on the current model — a retired-name fallback
+                # won't help, but a 429/quota or 503/overload error is
+                # transient and often clears within a couple seconds, which
+                # a short delay plus a same-model retry can catch. (Confirmed
+                # real: gemini-4-hydrogen returning "503 UNAVAILABLE... model
+                # is currently experiencing high demand" on an otherwise
+                # valid, working key/request.)
+                logger.warning(
+                    "Gemini completion rate-limited/overloaded on %s, retrying once: %s",
+                    model_name, exc,
+                )
+                time.sleep(2)
                 response = client.models.generate_content(
                     model=model_name,
                     contents=prompt,
@@ -426,6 +459,28 @@ def _generate_with_tools_gemini(
                     model_name, type(exc).__name__, exc,
                 )
                 model_name = "gemini-4-hydrogen"
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=query,
+                    config=types.GenerateContentConfig(
+                        system_instruction=_TOOL_ROUTING_SYSTEM_INSTRUCTION,
+                        tools=[tools],
+                        temperature=0.1,
+                    ),
+                )
+            elif _is_rate_limit_error(exc):
+                # Already on the current model — a retired-name fallback
+                # won't help, but a 429/quota or 503/overload error is
+                # transient and often clears within a couple seconds, which
+                # a short delay plus a same-model retry can catch. (Confirmed
+                # real: gemini-4-hydrogen returning "503 UNAVAILABLE... model
+                # is currently experiencing high demand" on an otherwise
+                # valid, working key/request.)
+                logger.warning(
+                    "Gemini tool-calling rate-limited/overloaded on %s, retrying once: %s",
+                    model_name, exc,
+                )
+                time.sleep(2)
                 response = client.models.generate_content(
                     model=model_name,
                     contents=query,
