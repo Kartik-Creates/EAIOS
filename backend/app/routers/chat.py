@@ -109,6 +109,56 @@ def _is_greeting(query: str) -> bool:
     return False
 
 
+# ── CONNECTION-STATUS FAST PATH ──────────────────────────────────────
+# "Is my X connected?" has one correct, factual answer that's already sitting
+# in the database — it doesn't need an LLM to reason about it, and routing it
+# through Gemini's tool-calling step means this always-answerable question
+# fails whenever that one API call has a bad moment (rate limit, transient
+# error). Answered directly from each connector's own chat_fn (same
+# SourceResult.connected flag every other caller already trusts), with zero
+# LLM calls — so it's instant and 100% reliable regardless of Gemini's
+# uptime/quota.
+
+_CONNECTION_STATUS_PATTERN = re.compile(
+    r"\b(is|are|am)\b.{0,40}\b(connect|link)(ed)?\b|\b(connect|link)(ed)?\b.{0,20}\?|"
+    r"\bdo i have\b.{0,30}\bconnect",
+    re.IGNORECASE,
+)
+
+# Maps the words a user would actually say to the connector registry's
+# canonical name — Google Calendar/Drive have multi-word display names users
+# shorten differently, so this is intentionally broader than ConnectorSpec's
+# own display_name field.
+_APP_NAME_TO_CONNECTOR = {
+    "gmail": "gmail", "email": "gmail", "mail": "gmail",
+    "jira": "jira",
+    "github": "github", "git hub": "github",
+    "calendar": "calendar", "google calendar": "calendar",
+    "drive": "google_drive", "google drive": "google_drive",
+    "slack": "slack",
+}
+
+
+def _connection_status_target(query: str) -> str | None:
+    """If `query` is asking whether a specific app is connected/linked,
+    return that app's canonical connector name; otherwise None.
+
+    Deliberately narrow: requires BOTH a connection-status phrasing (is/are
+    ... connected, or a bare "... connected?") AND an exact app-name match,
+    so a real content question like "show me my connected Jira tickets"
+    (no question-ish connection phrasing) or a vague "is it working" (no
+    named app) correctly falls through to the normal tool-calling flow
+    instead of being misrouted here.
+    """
+    if not _CONNECTION_STATUS_PATTERN.search(query):
+        return None
+    cleaned = re.sub(r"[^\w\s]", "", query.lower())
+    for phrase, connector_name in _APP_NAME_TO_CONNECTOR.items():
+        if re.search(rf"\b{re.escape(phrase)}\b", cleaned):
+            return connector_name
+    return None
+
+
 # ── MAIN CHAT ENDPOINT ──────────────────────────────────────────────
 
 
@@ -203,6 +253,40 @@ async def chat(
             flagged_for_review=False,
             source="none",
         )
+
+    # ── Step 1.5: Connection-status fast path (no LLM call at all) ──
+    connection_target = _connection_status_target(body.query)
+    if connection_target:
+        from app.connectors.registry import connector_registry
+
+        connector = connector_registry.get_connector(connection_target)
+        if connector and connector.chat_fn:
+            result = await connector.chat_fn(db, current_user)
+            if result.connected:
+                answer = f"Yes, your {connector.display_name} is connected."
+            elif result.error:
+                answer = (
+                    f"{connector.display_name} isn't connected — connect it "
+                    "from the Integrations settings page."
+                )
+            else:
+                answer = (
+                    f"No, your {connector.display_name} isn't connected yet. "
+                    "You can connect it from the Integrations settings page."
+                )
+
+            logger.info(
+                "chat_connection_status user_id=%s connector=%s connected=%s",
+                current_user.id, connection_target, result.connected,
+            )
+            return ChatResponse(
+                answer=answer,
+                confidence=0.0,
+                citations=[],
+                conversation_id=conversation_id,
+                flagged_for_review=False,
+                source=connection_target,
+            )
 
     # ── Step 2: Tool-calling via LLM ────────────────────────────────
     try:
