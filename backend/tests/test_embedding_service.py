@@ -97,7 +97,7 @@ async def test_embed_texts_gemini_path(monkeypatch):
     mock_genai_module.Client.assert_called_once_with(api_key="test-key")
     mock_client.models.embed_content.assert_called_once()
     call_kwargs = mock_client.models.embed_content.call_args.kwargs
-    assert call_kwargs["model"] == "text-embedding-004"
+    assert call_kwargs["model"] == "gemini-embedding-001"
     assert call_kwargs["contents"] == "test text for gemini"
     assert call_kwargs["config"].output_dimensionality == 768
 

@@ -37,8 +37,8 @@ async def test_generate_completion_gemini_path(monkeypatch):
     """When LLM_PROVIDER='gemini', generate_completion routes to Google Gemini API (google-genai).
 
     Uses "gemini-flash-latest" rather than "gemini-2.0-flash" deliberately —
-    the latter is one of the two retired model names _generate_gemini_completion
-    silently substitutes for "gemini-3.6-flash" (see the dedicated
+    the latter is one of the retired model names _generate_gemini_completion
+    silently substitutes for "gemini-4-hydrogen" (see the dedicated
     auto-upgrade test below), which would make this test about that
     substitution instead of the basic routing plumbing it's meant to cover.
     """
@@ -70,7 +70,7 @@ async def test_generate_completion_gemini_path(monkeypatch):
 @pytest.mark.asyncio
 async def test_generate_completion_gemini_auto_upgrades_retired_model_names(monkeypatch):
     """A configured GEMINI_MODEL of "gemini-2.0-flash" or "gemini-2.5-flash"
-    (both retired by Google) is silently substituted with "gemini-3.6-flash"
+    (both retired by Google) is silently substituted with "gemini-4-hydrogen"
     BEFORE the call is even attempted — not just as a failure fallback."""
     monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
@@ -88,7 +88,7 @@ async def test_generate_completion_gemini_auto_upgrades_retired_model_names(monk
     res = await generate_completion("What is our leave policy?")
     assert res == "Answer from the upgraded model."
     mock_client.models.generate_content.assert_called_once_with(
-        model="gemini-3.6-flash",
+        model="gemini-4-hydrogen",
         contents="What is our leave policy?",
     )
 
@@ -123,7 +123,7 @@ async def test_generate_completion_gemini_falls_back_on_any_failure(monkeypatch)
     assert mock_client.models.generate_content.call_count == 2
     first_call, second_call = mock_client.models.generate_content.call_args_list
     assert first_call.kwargs["model"] == "gemini-flash-latest"
-    assert second_call.kwargs["model"] == "gemini-3.6-flash"
+    assert second_call.kwargs["model"] == "gemini-4-hydrogen"
 
 
 @pytest.mark.asyncio

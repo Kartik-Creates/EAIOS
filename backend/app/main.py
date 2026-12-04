@@ -43,7 +43,10 @@ async def global_exception_handler(request: Request, exc: Exception):
     logger.exception("Unhandled error on %s %s: %s", request.method, request.url.path, exc)
     response = JSONResponse(
         status_code=500,
-        content={"detail": f"Internal server error: {exc!s}"},
+        # The real exception is already captured in the server log above —
+        # never echo it back to the client, which could leak internals
+        # (connection strings, hostnames, partial SQL) from library errors.
+        content={"detail": "Internal server error"},
     )
     origin = request.headers.get("origin")
     if origin:

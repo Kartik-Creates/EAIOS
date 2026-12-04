@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 import httpx
@@ -6,7 +7,7 @@ from app.core.config import settings
 
 logger = logging.getLogger("eaios.embedding")
 
-GEMINI_EMBED_MODEL = "text-embedding-004"
+GEMINI_EMBED_MODEL = "gemini-embedding-001"
 
 
 class EmbeddingServiceError(RuntimeError):
@@ -124,7 +125,10 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
 
     if provider == "gemini":
         logger.info("Routing embedding to Gemini API (%s), %d texts", GEMINI_EMBED_MODEL, len(texts))
-        return _embed_texts_gemini(texts)
+        # _embed_texts_gemini uses the synchronous google-genai client — run
+        # it on a worker thread so it doesn't block the event loop for every
+        # other concurrent request during its network round-trip.
+        return await asyncio.to_thread(_embed_texts_gemini, texts)
     elif provider == "ollama":
         logger.info("Routing embedding to Ollama (%s), %d texts", settings.OLLAMA_EMBED_MODEL, len(texts))
         return await _embed_texts_ollama(texts)

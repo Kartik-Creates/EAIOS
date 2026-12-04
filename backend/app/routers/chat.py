@@ -4,6 +4,7 @@ Flow: query → greeting check → tool-calling via LLM → RAG fallback.
 Tool-calling reuses existing briefing_service.py functions with per-user
 OAuth token isolation.  Tool results are framed as data, never instructions.
 """
+import asyncio
 import logging
 import re
 import uuid
@@ -220,15 +221,20 @@ async def chat(
         all_chunks = []  # only ever populated by search_company_documents
         sources_used: list[str] = []  # preserves call order, no duplicates
 
-        for call in tool_decision:
-            tool_name = call.get("name", "")
-            tool_args = call.get("args", {})
-            query_for_tool = tool_args.get("query", body.query)
-
-            result_text, tool_source, chunks = await dispatch_tool_call(
-                tool_name, db, current_user, query_for_tool,
-                tool_args=tool_args, conversation_id=conversation_id,
+        # A compound question can trigger multiple tool calls in one turn —
+        # dispatch them concurrently (same asyncio.gather pattern already
+        # used by get_priority_overview's 6-connector fan-out in
+        # chat_tools.py) instead of paying the sum of each tool's latency
+        # one at a time.
+        dispatch_results = await asyncio.gather(*(
+            dispatch_tool_call(
+                call.get("name", ""), db, current_user,
+                call.get("args", {}).get("query", body.query),
+                tool_args=call.get("args", {}), conversation_id=conversation_id,
             )
+            for call in tool_decision
+        ))
+        for result_text, tool_source, chunks in dispatch_results:
             all_results.append(result_text)
             all_chunks.extend(chunks)
             if tool_source not in sources_used:
