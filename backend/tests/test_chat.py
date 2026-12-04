@@ -899,21 +899,23 @@ async def test_chat_personal_data_question_gets_retry_message_not_rag_when_tool_
 
 
 @pytest.mark.asyncio
-async def test_chat_personal_data_question_gets_retry_message_when_tool_routing_returns_none(
+async def test_chat_personal_data_question_with_legitimate_empty_response_still_uses_rag(
     client, monkeypatch, db_session
 ):
-    """Covers the OTHER way tool-routing can produce nothing: the real
-    _generate_with_tools_gemini catches its own failure internally (e.g.
-    after exhausting its 503/overload retries) and returns None WITHOUT
-    raising — confirmed live as a real case that slipped past the
-    exception-only guard above. This must be caught too, from `None` alone,
-    not just from a propagated exception."""
+    """A real, successful Gemini API call that simply had nothing to call or
+    say ALSO returns bare None from generate_with_tools — this is NOT a
+    failure (no exception raised) and must still fall through to RAG as
+    normal. An earlier version of the retry-message guard incorrectly
+    treated every None as a failure, which meant a personal-data-sounding
+    question would show "trouble reaching that service" even when Gemini's
+    call actually succeeded — confirmed as a real regression. The guard
+    must only fire on a genuinely RAISED error, never on a plain None."""
     async def generate_with_tools_returns_none(query, tool_schemas):
         return None
 
     monkeypatch.setattr("app.routers.chat.generate_with_tools", generate_with_tools_returns_none)
 
-    token = register_and_login(client, "noneguarduser@example.com")
+    token = register_and_login(client, "emptyresponseuser@example.com")
     headers = {"Authorization": f"Bearer {token}"}
 
     response = client.post(
@@ -923,11 +925,10 @@ async def test_chat_personal_data_question_gets_retry_message_when_tool_routing_
     )
     assert response.status_code == 200
     data = response.json()
-    assert data["source"] == "none"
-    assert data["flagged_for_review"] is True
-    assert "trouble" in data["answer"].lower() or "try again" in data["answer"].lower()
-    assert "Source" not in data["answer"]
-    assert len(data["citations"]) == 0
+    # Falls through to RAG (the autouse fixture's fake_semantic_search finds
+    # no match for this query) — NOT the "trouble reaching that service"
+    # message, since nothing actually failed.
+    assert "trouble reaching" not in data["answer"].lower()
 
 
 @pytest.mark.asyncio

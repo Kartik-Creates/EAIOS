@@ -8,6 +8,7 @@ from app.services.llm_service import (
     LLMServiceError,
     generate_completion,
     generate_tool_response,
+    generate_with_tools,
 )
 
 
@@ -322,3 +323,60 @@ async def test_generate_tool_response_propagates_failure_without_retrying(monkey
     with pytest.raises(RuntimeError, match="simulated failure"):
         await generate_tool_response("What's my latest email?", "[GMAIL DATA] ...")
     assert calls["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_generate_with_tools_gemini_raises_on_genuine_api_failure(monkeypatch):
+    """A genuine, persistent Gemini API failure (non-rate-limit, or a
+    rate-limit that exhausts all retries) must RAISE, not return None.
+    Returning None here used to make a real failure indistinguishable from
+    a healthy call that simply had nothing to call/say — which meant
+    chat.py's retry-message guard (for when tool-routing is genuinely
+    unavailable) could never tell the two apart. Confirmed as a real
+    regression: this was previously swallowed into a silent None."""
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-3.8-flash")
+
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = RuntimeError(
+        "404 NOT_FOUND: model not found"
+    )
+
+    mock_genai_module = MagicMock()
+    mock_genai_module.Client.return_value = mock_client
+    monkeypatch.setattr("google.genai.Client", mock_genai_module.Client)
+
+    with pytest.raises(LLMServiceError):
+        await generate_with_tools("what are my todays priority", [
+            {"name": "get_gmail_briefing", "description": "x", "parameters": {}}
+        ])
+
+
+@pytest.mark.asyncio
+async def test_generate_with_tools_gemini_returns_none_on_legitimate_empty_response(monkeypatch):
+    """A fully SUCCESSFUL Gemini API call (no exception at all) that simply
+    has no function call and no text must still return None, exactly as
+    before — this is the legitimate "nothing to call" signal the caller
+    (chat.py) correctly falls through to RAG on, and must NOT be confused
+    with the genuine-failure case above."""
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-3.8-flash")
+
+    mock_response = MagicMock()
+    mock_response.function_calls = None
+    mock_response.candidates = []
+    mock_response.text = None
+
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = mock_response
+
+    mock_genai_module = MagicMock()
+    mock_genai_module.Client.return_value = mock_client
+    monkeypatch.setattr("google.genai.Client", mock_genai_module.Client)
+
+    result = await generate_with_tools("what's our leave policy?", [
+        {"name": "get_gmail_briefing", "description": "x", "parameters": {}}
+    ])
+    assert result is None
