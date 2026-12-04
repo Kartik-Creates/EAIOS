@@ -28,20 +28,30 @@ _RATE_LIMIT_RETRY_ATTEMPTS = 2
 # latency when Gemini is having a flaky moment.
 _RATE_LIMIT_RETRY_DELAY_SECONDS = 1.0
 
+# The google-genai SDK has NO default request timeout — confirmed live:
+# during a Gemini "high demand" period, a call can hang indefinitely
+# instead of failing fast with a clean 503, which means neither the retry
+# logic nor the caller's own exception handling ever gets a chance to run.
+# Bounding every request here turns a silent hang into a clean, catchable
+# timeout error after a reasonable wait.
+_GEMINI_REQUEST_TIMEOUT_MS = 20_000
+
 
 def _is_rate_limit_error(exc: Exception) -> bool:
     """True if `exc` looks like a transient, server-side Gemini failure that
-    is worth retrying: 429/RESOURCE_EXHAUSTED (quota) or 503/UNAVAILABLE
+    is worth retrying: 429/RESOURCE_EXHAUSTED (quota), 503/UNAVAILABLE
     ("model is currently experiencing high demand" — Google rejecting the
-    request due to its own capacity; confirmed as a real, reproducible
-    failure mode on gemini-4-hydrogen specifically, though not tied to that
-    one model). As opposed to a
-    permanent failure like an invalid model name or bad API key, both of
-    these clear within seconds on Google's end."""
+    request due to its own capacity), or 504/DEADLINE_EXCEEDED (confirmed
+    live: during a "high demand" period, a request can hang until our own
+    client-side timeout fires rather than failing fast — both are symptoms
+    of the same underlying overload, not tied to any one model). As opposed
+    to a permanent failure like an invalid model name or bad API key, all
+    of these clear within seconds on Google's end."""
     text = str(exc).lower()
     return (
         "429" in text or "resource_exhausted" in text or "rate limit" in text or "quota" in text
         or "503" in text or "unavailable" in text or "high demand" in text
+        or "504" in text or "deadline_exceeded" in text or "deadline exceeded" in text
     )
 
 
@@ -108,8 +118,12 @@ def _generate_gemini_completion(prompt: str) -> str:
 
     try:
         from google import genai
+        from google.genai import types
 
-        client = genai.Client(api_key=settings.GEMINI_API_KEY)
+        client = genai.Client(
+            api_key=settings.GEMINI_API_KEY,
+            http_options=types.HttpOptions(timeout=_GEMINI_REQUEST_TIMEOUT_MS),
+        )
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -463,7 +477,10 @@ def _generate_with_tools_gemini(
         from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=settings.GEMINI_API_KEY)
+        client = genai.Client(
+            api_key=settings.GEMINI_API_KEY,
+            http_options=types.HttpOptions(timeout=_GEMINI_REQUEST_TIMEOUT_MS),
+        )
 
         # Build Gemini tool declarations
         declarations = _build_gemini_tool_declarations(tool_schemas)
