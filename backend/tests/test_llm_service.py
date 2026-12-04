@@ -38,7 +38,7 @@ async def test_generate_completion_gemini_path(monkeypatch):
 
     Uses "gemini-flash-latest" rather than "gemini-2.0-flash" deliberately —
     the latter is one of the retired model names _generate_gemini_completion
-    silently substitutes for "gemini-4-hydrogen" (see the dedicated
+    silently substitutes for "gemini-3.8-flash" (see the dedicated
     auto-upgrade test below), which would make this test about that
     substitution instead of the basic routing plumbing it's meant to cover.
     """
@@ -70,7 +70,7 @@ async def test_generate_completion_gemini_path(monkeypatch):
 @pytest.mark.asyncio
 async def test_generate_completion_gemini_auto_upgrades_retired_model_names(monkeypatch):
     """A configured GEMINI_MODEL of "gemini-2.0-flash" or "gemini-2.5-flash"
-    (both retired by Google) is silently substituted with "gemini-4-hydrogen"
+    (both retired by Google) is silently substituted with "gemini-3.8-flash"
     BEFORE the call is even attempted — not just as a failure fallback."""
     monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
@@ -88,7 +88,7 @@ async def test_generate_completion_gemini_auto_upgrades_retired_model_names(monk
     res = await generate_completion("What is our leave policy?")
     assert res == "Answer from the upgraded model."
     mock_client.models.generate_content.assert_called_once_with(
-        model="gemini-4-hydrogen",
+        model="gemini-3.8-flash",
         contents="What is our leave policy?",
     )
 
@@ -123,7 +123,7 @@ async def test_generate_completion_gemini_falls_back_on_any_failure(monkeypatch)
     assert mock_client.models.generate_content.call_count == 2
     first_call, second_call = mock_client.models.generate_content.call_args_list
     assert first_call.kwargs["model"] == "gemini-flash-latest"
-    assert second_call.kwargs["model"] == "gemini-4-hydrogen"
+    assert second_call.kwargs["model"] == "gemini-3.8-flash"
 
 
 @pytest.mark.asyncio
@@ -149,13 +149,13 @@ async def test_generate_completion_gemini_raises_if_fallback_also_fails(monkeypa
 
 @pytest.mark.asyncio
 async def test_generate_completion_gemini_retries_once_on_rate_limit_when_already_current_model(monkeypatch):
-    """When GEMINI_MODEL is already the current model (gemini-4-hydrogen, not
+    """When GEMINI_MODEL is already the current model (gemini-3.8-flash, not
     a retired name), the retired-name fallback branch can't fire — but a
     429/quota-shaped failure is transient and worth one same-model retry
     instead of failing immediately on the first hiccup."""
     monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
-    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-3.8-flash")
     monkeypatch.setattr("time.sleep", lambda *_: None)
 
     mock_client = MagicMock()
@@ -178,11 +178,11 @@ async def test_generate_completion_gemini_retries_once_on_rate_limit_when_alread
 @pytest.mark.asyncio
 async def test_generate_completion_gemini_retries_once_on_503_overload(monkeypatch):
     """A 503 'model is currently experiencing high demand' error — confirmed
-    real for gemini-4-hydrogen via a live API call during debugging — is as
+    real for gemini-3.8-flash via a live API call during debugging — is as
     transient as a 429 and deserves the same one-retry treatment."""
     monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
-    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-3.8-flash")
     monkeypatch.setattr("time.sleep", lambda *_: None)
 
     mock_client = MagicMock()
@@ -208,6 +208,32 @@ async def test_generate_completion_gemini_retries_once_on_503_overload(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_generate_completion_gemini_survives_two_consecutive_503s(monkeypatch):
+    """Confirmed via a live API call during debugging: gemini-3.8-flash can
+    return 503 'high demand' TWICE in a row, back to back, on an otherwise
+    healthy key/request — a single retry isn't always enough. This must
+    survive 2 consecutive 503s and succeed on the 3rd real attempt."""
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-3.8-flash")
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+
+    overload = RuntimeError("503 UNAVAILABLE: model is currently experiencing high demand")
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = "Answer after both overloads cleared."
+    mock_client.models.generate_content.side_effect = [overload, overload, mock_response]
+
+    mock_genai_module = MagicMock()
+    mock_genai_module.Client.return_value = mock_client
+    monkeypatch.setattr("google.genai.Client", mock_genai_module.Client)
+
+    res = await generate_completion("What is our leave policy?")
+    assert res == "Answer after both overloads cleared."
+    assert mock_client.models.generate_content.call_count == 3
+
+
+@pytest.mark.asyncio
 async def test_generate_completion_gemini_no_retry_on_non_rate_limit_when_already_current_model(monkeypatch):
     """A non-rate-limit failure on the current model (e.g. a genuinely
     invalid model name or bad key) is NOT worth retrying — it would fail
@@ -215,7 +241,7 @@ async def test_generate_completion_gemini_no_retry_on_non_rate_limit_when_alread
     not waste a second API call on a failure that can't recover."""
     monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
-    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-3.8-flash")
 
     mock_client = MagicMock()
     mock_client.models.generate_content.side_effect = RuntimeError("404 NOT_FOUND: model not found")

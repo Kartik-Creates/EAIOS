@@ -862,6 +862,68 @@ async def test_chat_content_question_not_misrouted_to_connection_status(client, 
 
 
 @pytest.mark.asyncio
+async def test_chat_personal_data_question_gets_retry_message_not_rag_when_tool_routing_errors(
+    client, monkeypatch, db_session
+):
+    """If Gemini's tool-routing call itself fails (e.g. a transient API
+    error) for a question that's clearly about a connected app's data, the
+    answer must be an honest 'try again' message — NOT a document search,
+    which would surface irrelevant company-document excerpts and read as a
+    broken/confused answer for a question that was never about documents."""
+    async def failing_generate_with_tools(query, tool_schemas):
+        raise RuntimeError("503 UNAVAILABLE: model is currently experiencing high demand")
+
+    monkeypatch.setattr("app.routers.chat.generate_with_tools", failing_generate_with_tools)
+
+    token = register_and_login(client, "retrymsguser@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = client.post(
+        "/api/v1/chat",
+        json={"query": "what is my priority mail"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["source"] == "none"
+    assert data["flagged_for_review"] is True
+    assert "trouble" in data["answer"].lower() or "try again" in data["answer"].lower()
+    assert "Source" not in data["answer"]
+    assert len(data["citations"]) == 0
+
+    # Must NOT have been logged as an unanswered document-search query —
+    # this was never a document question to begin with.
+    stmt = select(UnansweredQuery)
+    rows = (await db_session.execute(stmt)).scalars().all()
+    assert len(rows) == 0
+
+
+@pytest.mark.asyncio
+async def test_chat_company_document_question_still_uses_rag_when_tool_routing_errors(
+    client, monkeypatch, db_session
+):
+    """The guard is narrow: a real company-document question must still go
+    through RAG as normal even if tool-routing happened to error, since it
+    was never personal-data-shaped in the first place."""
+    async def failing_generate_with_tools(query, tool_schemas):
+        raise RuntimeError("503 UNAVAILABLE: model is currently experiencing high demand")
+
+    monkeypatch.setattr("app.routers.chat.generate_with_tools", failing_generate_with_tools)
+
+    token = register_and_login(client, "ragstillworksuser@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = client.post(
+        "/api/v1/chat",
+        json={"query": "What's our leave policy?"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["source"] == "documents"
+
+
+@pytest.mark.asyncio
 async def test_chat_cross_user_token_isolation(client, db_session):
     """User B asking about emails must NOT access User A's Gmail token."""
     user_a = User(

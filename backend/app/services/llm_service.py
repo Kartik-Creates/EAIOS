@@ -14,14 +14,22 @@ class LLMServiceError(RuntimeError):
     """Raised when the active LLM provider (Ollama or Gemini) is unreachable or returns an error."""
 
 
+# A 503 "high demand" overload (observed live on gemini-4-hydrogen, TWICE in
+# a row back to back) means a single retry isn't always enough — this
+# allows a few short-delay attempts before giving up, regardless of which
+# Gemini model is currently configured.
+_RATE_LIMIT_RETRY_ATTEMPTS = 2
+
+
 def _is_rate_limit_error(exc: Exception) -> bool:
     """True if `exc` looks like a transient, server-side Gemini failure that
-    is worth one same-model retry: 429/RESOURCE_EXHAUSTED (quota) or
-    503/UNAVAILABLE ("model is currently experiencing high demand" — Google
-    rejecting the request due to its own capacity, confirmed as a real,
-    reproducible failure mode for gemini-4-hydrogen specifically). As
-    opposed to a permanent failure like an invalid model name or bad API
-    key, both of these clear within seconds on Google's end."""
+    is worth retrying: 429/RESOURCE_EXHAUSTED (quota) or 503/UNAVAILABLE
+    ("model is currently experiencing high demand" — Google rejecting the
+    request due to its own capacity; confirmed as a real, reproducible
+    failure mode on gemini-4-hydrogen specifically, though not tied to that
+    one model). As opposed to a
+    permanent failure like an invalid model name or bad API key, both of
+    these clear within seconds on Google's end."""
     text = str(exc).lower()
     return (
         "429" in text or "resource_exhausted" in text or "rate limit" in text or "quota" in text
@@ -87,8 +95,8 @@ def _generate_gemini_completion(prompt: str) -> str:
 
     model_name = settings.GEMINI_MODEL
     # Auto-upgrade deprecated/retired Gemini models to current version
-    if model_name in ("gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.6-flash"):
-        model_name = "gemini-4-hydrogen"
+    if model_name in ("gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.6-flash", "gemini-4-hydrogen"):
+        model_name = "gemini-3.8-flash"
 
     try:
         from google import genai
@@ -100,13 +108,13 @@ def _generate_gemini_completion(prompt: str) -> str:
                 contents=prompt,
             )
         except Exception as exc:
-            if model_name != "gemini-4-hydrogen":
+            if model_name != "gemini-3.8-flash":
                 logger.warning(
-                    "Gemini completion failed with %s, retrying with gemini-4-hydrogen: %s",
+                    "Gemini completion failed with %s, retrying with gemini-3.8-flash: %s",
                     model_name,
                     exc,
                 )
-                model_name = "gemini-4-hydrogen"
+                model_name = "gemini-3.8-flash"
                 response = client.models.generate_content(
                     model=model_name,
                     contents=prompt,
@@ -114,20 +122,32 @@ def _generate_gemini_completion(prompt: str) -> str:
             elif _is_rate_limit_error(exc):
                 # Already on the current model — a retired-name fallback
                 # won't help, but a 429/quota or 503/overload error is
-                # transient and often clears within a couple seconds, which
-                # a short delay plus a same-model retry can catch. (Confirmed
-                # real: gemini-4-hydrogen returning "503 UNAVAILABLE... model
-                # is currently experiencing high demand" on an otherwise
-                # valid, working key/request.)
-                logger.warning(
-                    "Gemini completion rate-limited/overloaded on %s, retrying once: %s",
-                    model_name, exc,
-                )
-                time.sleep(2)
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                )
+                # transient. Confirmed real and NOT always a single blip on
+                # gemini-4-hydrogen ("503 UNAVAILABLE... model is currently
+                # experiencing high demand" observed twice in a row, back to
+                # back, on an otherwise valid, working key/request) — this
+                # retry logic is kept for whichever model is configured, and
+                # retries up to _RATE_LIMIT_RETRY_ATTEMPTS times with a short
+                # delay between each, instead of giving up after just one.
+                response = None
+                last_exc = exc
+                for attempt in range(1, _RATE_LIMIT_RETRY_ATTEMPTS + 1):
+                    logger.warning(
+                        "Gemini completion rate-limited/overloaded on %s "
+                        "(attempt %d/%d), retrying: %s",
+                        model_name, attempt, _RATE_LIMIT_RETRY_ATTEMPTS, last_exc,
+                    )
+                    time.sleep(2)
+                    try:
+                        response = client.models.generate_content(
+                            model=model_name,
+                            contents=prompt,
+                        )
+                        break
+                    except Exception as retry_exc:
+                        if not _is_rate_limit_error(retry_exc) or attempt == _RATE_LIMIT_RETRY_ATTEMPTS:
+                            raise
+                        last_exc = retry_exc
             else:
                 raise
 
@@ -428,8 +448,8 @@ def _generate_with_tools_gemini(
 
     model_name = settings.GEMINI_MODEL
     # Auto-upgrade deprecated/retired Gemini models to current version
-    if model_name in ("gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.6-flash"):
-        model_name = "gemini-4-hydrogen"
+    if model_name in ("gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.6-flash", "gemini-4-hydrogen"):
+        model_name = "gemini-3.8-flash"
 
     try:
         from google import genai
@@ -452,13 +472,13 @@ def _generate_with_tools_gemini(
                 ),
             )
         except Exception as exc:
-            if model_name != "gemini-4-hydrogen":
+            if model_name != "gemini-3.8-flash":
                 logger.warning(
                     "Gemini tool-calling failed with %s (%s: %s), retrying with "
-                    "gemini-4-hydrogen",
+                    "gemini-3.8-flash",
                     model_name, type(exc).__name__, exc,
                 )
-                model_name = "gemini-4-hydrogen"
+                model_name = "gemini-3.8-flash"
                 response = client.models.generate_content(
                     model=model_name,
                     contents=query,
@@ -471,25 +491,37 @@ def _generate_with_tools_gemini(
             elif _is_rate_limit_error(exc):
                 # Already on the current model — a retired-name fallback
                 # won't help, but a 429/quota or 503/overload error is
-                # transient and often clears within a couple seconds, which
-                # a short delay plus a same-model retry can catch. (Confirmed
-                # real: gemini-4-hydrogen returning "503 UNAVAILABLE... model
-                # is currently experiencing high demand" on an otherwise
-                # valid, working key/request.)
-                logger.warning(
-                    "Gemini tool-calling rate-limited/overloaded on %s, retrying once: %s",
-                    model_name, exc,
-                )
-                time.sleep(2)
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=query,
-                    config=types.GenerateContentConfig(
-                        system_instruction=_TOOL_ROUTING_SYSTEM_INSTRUCTION,
-                        tools=[tools],
-                        temperature=0.1,
-                    ),
-                )
+                # transient. Confirmed real and NOT always a single blip on
+                # gemini-4-hydrogen ("503 UNAVAILABLE... model is currently
+                # experiencing high demand" observed twice in a row, back to
+                # back, on an otherwise valid, working key/request) — this
+                # retry logic is kept for whichever model is configured, and
+                # retries up to _RATE_LIMIT_RETRY_ATTEMPTS times with a short
+                # delay between each, instead of giving up after just one.
+                response = None
+                last_exc = exc
+                for attempt in range(1, _RATE_LIMIT_RETRY_ATTEMPTS + 1):
+                    logger.warning(
+                        "Gemini tool-calling rate-limited/overloaded on %s "
+                        "(attempt %d/%d), retrying: %s",
+                        model_name, attempt, _RATE_LIMIT_RETRY_ATTEMPTS, last_exc,
+                    )
+                    time.sleep(2)
+                    try:
+                        response = client.models.generate_content(
+                            model=model_name,
+                            contents=query,
+                            config=types.GenerateContentConfig(
+                                system_instruction=_TOOL_ROUTING_SYSTEM_INSTRUCTION,
+                                tools=[tools],
+                                temperature=0.1,
+                            ),
+                        )
+                        break
+                    except Exception as retry_exc:
+                        if not _is_rate_limit_error(retry_exc) or attempt == _RATE_LIMIT_RETRY_ATTEMPTS:
+                            raise
+                        last_exc = retry_exc
             else:
                 raise
 
