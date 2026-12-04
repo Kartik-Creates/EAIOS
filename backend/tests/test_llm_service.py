@@ -208,6 +208,32 @@ async def test_generate_completion_gemini_retries_once_on_503_overload(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_generate_completion_gemini_survives_two_consecutive_503s(monkeypatch):
+    """Confirmed via a live API call during debugging: gemini-4-hydrogen can
+    return 503 'high demand' TWICE in a row, back to back, on an otherwise
+    healthy key/request — a single retry isn't always enough. This must
+    survive 2 consecutive 503s and succeed on the 3rd real attempt."""
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+
+    overload = RuntimeError("503 UNAVAILABLE: model is currently experiencing high demand")
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = "Answer after both overloads cleared."
+    mock_client.models.generate_content.side_effect = [overload, overload, mock_response]
+
+    mock_genai_module = MagicMock()
+    mock_genai_module.Client.return_value = mock_client
+    monkeypatch.setattr("google.genai.Client", mock_genai_module.Client)
+
+    res = await generate_completion("What is our leave policy?")
+    assert res == "Answer after both overloads cleared."
+    assert mock_client.models.generate_content.call_count == 3
+
+
+@pytest.mark.asyncio
 async def test_generate_completion_gemini_no_retry_on_non_rate_limit_when_already_current_model(monkeypatch):
     """A non-rate-limit failure on the current model (e.g. a genuinely
     invalid model name or bad key) is NOT worth retrying — it would fail
