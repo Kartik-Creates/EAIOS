@@ -6,7 +6,7 @@ from app.core.config import settings
 
 logger = logging.getLogger("eaios.embedding")
 
-GEMINI_EMBED_MODEL = "gemini-embedding-001"
+GEMINI_EMBED_MODEL = "text-embedding-004"
 
 
 class EmbeddingServiceError(RuntimeError):
