@@ -113,8 +113,8 @@ def _generate_gemini_completion(prompt: str) -> str:
 
     model_name = settings.GEMINI_MODEL
     # Auto-upgrade deprecated/retired Gemini models to current version
-    if model_name in ("gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.6-flash", "gemini-4-hydrogen"):
-        model_name = "gemini-3.8-flash"
+    if model_name in ("gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.8-flash", "gemini-4-hydrogen"):
+        model_name = "gemini-3.6-flash"
 
     try:
         from google import genai
@@ -130,13 +130,13 @@ def _generate_gemini_completion(prompt: str) -> str:
                 contents=prompt,
             )
         except Exception as exc:
-            if model_name != "gemini-3.8-flash":
+            if model_name != "gemini-3.6-flash":
                 logger.warning(
-                    "Gemini completion failed with %s, retrying with gemini-3.8-flash: %s",
+                    "Gemini completion failed with %s, retrying with gemini-3.6-flash: %s",
                     model_name,
                     exc,
                 )
-                model_name = "gemini-3.8-flash"
+                model_name = "gemini-3.6-flash"
                 response = client.models.generate_content(
                     model=model_name,
                     contents=prompt,
@@ -470,8 +470,8 @@ def _generate_with_tools_gemini(
 
     model_name = settings.GEMINI_MODEL
     # Auto-upgrade deprecated/retired Gemini models to current version
-    if model_name in ("gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.6-flash", "gemini-4-hydrogen"):
-        model_name = "gemini-3.8-flash"
+    if model_name in ("gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.8-flash", "gemini-4-hydrogen"):
+        model_name = "gemini-3.6-flash"
 
     try:
         from google import genai
@@ -497,13 +497,13 @@ def _generate_with_tools_gemini(
                 ),
             )
         except Exception as exc:
-            if model_name != "gemini-3.8-flash":
+            if model_name != "gemini-3.6-flash":
                 logger.warning(
                     "Gemini tool-calling failed with %s (%s: %s), retrying with "
-                    "gemini-3.8-flash",
+                    "gemini-3.6-flash",
                     model_name, type(exc).__name__, exc,
                 )
-                model_name = "gemini-3.8-flash"
+                model_name = "gemini-3.6-flash"
                 response = client.models.generate_content(
                     model=model_name,
                     contents=query,
