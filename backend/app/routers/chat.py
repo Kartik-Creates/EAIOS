@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.deps import get_current_user, get_db
 from app.core.rate_limit import limiter
+from app.db.session import AsyncSessionLocal
 from app.models.chat_message import ChatMessage
 from app.models.unanswered_query import UnansweredQuery
 from app.models.user import User
@@ -343,14 +344,36 @@ async def chat(
         # used by get_priority_overview's 6-connector fan-out in
         # chat_tools.py) instead of paying the sum of each tool's latency
         # one at a time.
-        dispatch_results = await asyncio.gather(*(
-            dispatch_tool_call(
-                call.get("name", ""), db, current_user,
-                call.get("args", {}).get("query", body.query),
-                tool_args=call.get("args", {}), conversation_id=conversation_id,
-            )
-            for call in tool_decision
-        ))
+        #
+        # SQLAlchemy's AsyncSession isn't safe for concurrent use across
+        # coroutines, so only the single-tool case (the overwhelming
+        # majority of requests) reuses this request's shared `db` exactly
+        # as before. Whenever MORE than one tool call is actually running
+        # concurrently, each gets its own isolated session instead — two
+        # tools racing a read/write against the same shared session (e.g.
+        # one refreshing an OAuth token mid-call) can hang indefinitely
+        # with no error, which is the same bug confirmed and fixed for
+        # get_priority_overview's 6-connector fan-out.
+        if len(tool_decision) > 1:
+            async def _dispatch_isolated(call: dict):
+                async with AsyncSessionLocal() as isolated_db:
+                    return await dispatch_tool_call(
+                        call.get("name", ""), isolated_db, current_user,
+                        call.get("args", {}).get("query", body.query),
+                        tool_args=call.get("args", {}), conversation_id=conversation_id,
+                    )
+
+            dispatch_results = await asyncio.gather(*(
+                _dispatch_isolated(call) for call in tool_decision
+            ))
+        else:
+            dispatch_results = [
+                await dispatch_tool_call(
+                    tool_decision[0].get("name", ""), db, current_user,
+                    tool_decision[0].get("args", {}).get("query", body.query),
+                    tool_args=tool_decision[0].get("args", {}), conversation_id=conversation_id,
+                )
+            ]
         for result_text, tool_source, chunks in dispatch_results:
             all_results.append(result_text)
             all_chunks.extend(chunks)
