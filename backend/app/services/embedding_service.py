@@ -69,7 +69,14 @@ def _embed_texts_gemini(texts: list[str]) -> list[list[float]]:
         from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=settings.GEMINI_API_KEY)
+        # The google-genai SDK has NO default request timeout — without one,
+        # a call can hang indefinitely during a Gemini "high demand" period
+        # instead of failing fast with a catchable error (confirmed live on
+        # the chat/tool-calling path; same client setup, same risk here).
+        client = genai.Client(
+            api_key=settings.GEMINI_API_KEY,
+            http_options=types.HttpOptions(timeout=20_000),
+        )
 
         vectors: list[list[float]] = []
         for text in texts:

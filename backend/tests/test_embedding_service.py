@@ -94,7 +94,8 @@ async def test_embed_texts_gemini_path(monkeypatch):
     assert len(result[0]) == 768
 
     # Verify Client initialization and embed_content call
-    mock_genai_module.Client.assert_called_once_with(api_key="test-key")
+    mock_genai_module.Client.assert_called_once()
+    assert mock_genai_module.Client.call_args.kwargs["api_key"] == "test-key"
     mock_client.models.embed_content.assert_called_once()
     call_kwargs = mock_client.models.embed_content.call_args.kwargs
     assert call_kwargs["model"] == "gemini-embedding-001"
