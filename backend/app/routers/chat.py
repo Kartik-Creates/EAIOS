@@ -159,6 +159,37 @@ def _connection_status_target(query: str) -> str | None:
     return None
 
 
+# ── PERSONAL-DATA QUESTION GUARD (for when tool-routing itself fails) ──
+# If Gemini's tool-routing call errors out (e.g. the Gemini API having a bad
+# moment), chat.py falls through to the generic RAG/document-search path —
+# which is wrong for a question that was never about company documents in
+# the first place. Searching the document store for "what's my priority
+# email" surfaces irrelevant excerpts (e.g. the system's own architecture
+# PDF) and looks like a broken, confused answer. This is a last-resort guard,
+# not a router: a question that merely LOOKS personal-data-shaped (mentions
+# gmail/jira/etc.) only hits this path after the real tool-routing call has
+# already failed — it does not replace or run before that normal flow.
+_PERSONAL_DATA_HINT_WORDS = frozenset(
+    list(_APP_NAME_TO_CONNECTOR.keys())
+    + ["inbox", "priority", "ticket", "tickets", "meeting", "meetings",
+       "schedule", "commit", "commits", "pull request", "pr", "message",
+       "messages", "channel", "file", "files", "document", "documents",
+       "draft", "unread"]
+)
+
+
+def _looks_like_personal_data_question(query: str) -> bool:
+    """True if `query` plausibly concerns a connected app's live data
+    (as opposed to a company-policy/knowledge-base question) — used only to
+    decide whether a tool-routing FAILURE should show an honest retry
+    message instead of silently searching company documents."""
+    cleaned = re.sub(r"[^\w\s]", "", query.lower())
+    return any(
+        re.search(rf"\b{re.escape(word)}\b", cleaned)
+        for word in _PERSONAL_DATA_HINT_WORDS
+    )
+
+
 # ── MAIN CHAT ENDPOINT ──────────────────────────────────────────────
 
 
@@ -289,6 +320,7 @@ async def chat(
             )
 
     # ── Step 2: Tool-calling via LLM ────────────────────────────────
+    tool_calling_errored = False
     try:
         tool_decision = await generate_with_tools(body.query, TOOL_SCHEMAS)
     except Exception as exc:
@@ -298,6 +330,7 @@ async def chat(
             type(exc).__name__, exc, conversation_id, body.query,
         )
         tool_decision = None
+        tool_calling_errored = True
 
     # If model requested tool calls, execute them
     if isinstance(tool_decision, list) and tool_decision:
@@ -384,6 +417,31 @@ async def chat(
             citations=[],
             conversation_id=conversation_id,
             flagged_for_review=False,
+            source="none",
+        )
+
+    # ── Step 2.5: Personal-data guard (only when tool-routing ERRORED) ──
+    # If the tool-routing call itself failed (vs. legitimately deciding no
+    # tool applies) AND the question looks like it was about a connected
+    # app's data, searching company documents next would be searching the
+    # wrong store entirely — it surfaces irrelevant document excerpts that
+    # read as a confused, broken answer. An honest "try again" beats that.
+    if tool_calling_errored and _looks_like_personal_data_question(body.query):
+        logger.info(
+            "chat_tool_routing_unavailable user_id=%s query=%r — skipping RAG, "
+            "returning honest retry message",
+            current_user.id, body.query,
+        )
+        return ChatResponse(
+            answer=(
+                "I'm having trouble reaching that service right now — this "
+                "looks like it needs a live lookup that isn't going through "
+                "at the moment. Please try asking again in a few seconds."
+            ),
+            confidence=0.0,
+            citations=[],
+            conversation_id=conversation_id,
+            flagged_for_review=True,
             source="none",
         )
 
