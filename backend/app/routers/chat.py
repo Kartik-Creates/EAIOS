@@ -443,19 +443,19 @@ async def chat(
             source="none",
         )
 
-    # ── Step 2.5: Personal-data guard (tool-routing produced NO decision) ──
-    # Covers two cases that both end up with tool_decision falsy: the
-    # tool-routing call raised here (tool_calling_errored=True), OR
-    # _generate_with_tools_gemini caught its own failure internally and
-    # returned None (e.g. after exhausting its 503/overload retries) — from
-    # here those look identical, so this checks "no decision at all" rather
-    # than relying on the exception having propagated to this try/except.
-    # If the question looks like it needs a connected app's live data,
-    # searching company documents next would search the wrong store
-    # entirely — it surfaces irrelevant document excerpts that read as a
-    # confused, broken answer. An honest "try again" beats that.
-    tool_routing_produced_nothing = tool_calling_errored or tool_decision is None
-    if tool_routing_produced_nothing and _looks_like_personal_data_question(body.query):
+    # ── Step 2.5: Personal-data guard (only when tool-routing ERRORED) ──
+    # If the tool-routing call itself failed (genuinely raised — see
+    # _generate_with_tools_gemini, which now re-raises rather than
+    # swallowing a real failure into the same None it returns for a
+    # healthy-but-empty response) AND the question looks like it was about
+    # a connected app's data, searching company documents next would search
+    # the wrong store entirely — it surfaces irrelevant document excerpts
+    # that read as a confused, broken answer. An honest "try again" beats
+    # that. Deliberately NOT triggered by tool_decision is None alone: that
+    # also covers a legitimate, fully successful API call that simply had
+    # nothing to call/say, which must fall through to RAG as normal, not
+    # show a "service unavailable" message for a call that actually worked.
+    if tool_calling_errored and _looks_like_personal_data_question(body.query):
         logger.info(
             "chat_tool_routing_unavailable user_id=%s query=%r — skipping RAG, "
             "returning honest retry message",

@@ -571,16 +571,21 @@ def _generate_with_tools_gemini(
     except Exception as exc:
         if isinstance(exc, LLMServiceError):
             raise
-        # Falling through to RAG here is silent to the user — a query that
-        # should have matched a tool (e.g. "what's my latest email") instead
-        # quietly becomes a document search that reports "not found", which
-        # looks like a routing bug rather than an upstream failure. Logging
-        # the exception type/message (not just its string form) and the
-        # query that triggered it makes that distinction visible in Render
-        # logs after the fact, without changing the fallback behavior itself.
+        # Re-raise (don't swallow into a silent None) so the caller
+        # (chat.py) can tell a genuine API failure apart from a healthy
+        # call that simply had nothing to say (the OTHER, legitimate
+        # `return None` above, at the end of the try block). Swallowing
+        # this here used to make every failure look identical to "Gemini
+        # looked and decided no tool applies" — which meant chat.py's own
+        # personal-data retry-message guard (for when tool-routing is
+        # genuinely unavailable) could never fire from this path, and also
+        # meant a real failure couldn't be told apart from a legitimate
+        # empty response once it reached chat.py.
         logger.warning(
-            "Gemini tool-calling failed (%s: %s) for query=%r — falling back to RAG",
+            "Gemini tool-calling failed (%s: %s) for query=%r — raising to caller",
             type(exc).__name__, exc, query,
         )
-        return None  # type: ignore[return-value]
+        raise LLMServiceError(
+            f"Gemini tool-calling failed: {type(exc).__name__}: {exc}"
+        ) from exc
 
