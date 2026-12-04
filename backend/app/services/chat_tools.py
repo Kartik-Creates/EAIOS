@@ -18,6 +18,7 @@ import logging
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.session import AsyncSessionLocal
 from app.models.user import User
 from app.schemas.briefing import SourceResult
 from app.services.email_draft_service import EmailDraftResult, create_gmail_draft
@@ -31,6 +32,24 @@ from app.services.retrieval_service import (
 )
 
 logger = logging.getLogger("eaios.chat_tools")
+
+
+async def _run_chat_fn_isolated(connector, user: User) -> SourceResult:
+    """Run one connector's chat_fn in its OWN dedicated DB session, never the
+    request's shared one.
+
+    SQLAlchemy's AsyncSession is not safe for concurrent use from multiple
+    coroutines/tasks — get_priority_overview fans out to all 6 connectors
+    via asyncio.gather(), and some chat_fns (e.g. Jira's) write to the DB
+    mid-call to persist a refreshed OAuth token. Two connectors racing a
+    read/write against the SAME session at the same moment can hang
+    indefinitely with no error — confirmed as the real cause of
+    get_priority_overview occasionally never responding at all. A separate
+    session per connector removes the shared state entirely, so there's
+    nothing left to race.
+    """
+    async with AsyncSessionLocal() as isolated_db:
+        return await connector.chat_fn(isolated_db, user)
 
 # ── TOOL SCHEMAS (Gemini function declaration format) ────────────────
 
@@ -523,13 +542,18 @@ async def dispatch_tool_call(
             (name, connector_registry.get_connector(name)) for name in _OVERVIEW_SOURCES
         ]
         available = [(name, c) for name, c in named_connectors if c and c.chat_fn]
+        # Each connector runs against its OWN isolated DB session (never the
+        # request's shared `db`) — see _run_chat_fn_isolated's docstring:
+        # sharing one AsyncSession across concurrent coroutines can hang
+        # indefinitely when one connector (e.g. Jira) writes a refreshed
+        # OAuth token mid-call while another is reading.
         # return_exceptions=True: each chat_fn already catches its own errors
         # into SourceResult.error, but this is a second line of defense so
         # one connector raising unexpectedly (e.g. a timeout racing its own
         # httpx client) degrades just that source instead of failing the
         # entire cross-app overview for every other, healthy connector.
         raw_results = await asyncio.gather(
-            *(c.chat_fn(db, user) for _, c in available), return_exceptions=True
+            *(_run_chat_fn_isolated(c, user) for _, c in available), return_exceptions=True
         )
         results = [
             r if isinstance(r, SourceResult)

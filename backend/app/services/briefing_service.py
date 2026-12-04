@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.core.security import decrypt_token, encrypt_token
+from app.db.session import AsyncSessionLocal
 from app.models.oauth_token import OAuthToken
 from app.models.user import User
 from app.schemas.briefing import (
@@ -1131,12 +1132,29 @@ async def get_slack_briefing(db: AsyncSession, user: User) -> SourceResult:
 # ── 7. ORCHESTRATION PIPELINE ───────────────────────────────────────
 
 
+async def _run_briefing_fn_isolated(connector, user: User) -> SourceResult:
+    """Run one connector's briefing_fn in its OWN dedicated DB session, never
+    the request's shared one — see generate_daily_briefing for why."""
+    async with AsyncSessionLocal() as isolated_db:
+        return await connector.briefing_fn(isolated_db, user)
+
+
 async def generate_daily_briefing(db: AsyncSession, user: User) -> BriefingResponse:
-    """Execute all implemented connector briefing functions concurrently, aggregate items, and generate synthesized summary."""
+    """Execute all implemented connector briefing functions concurrently, aggregate items, and generate synthesized summary.
+
+    Each connector runs against its OWN isolated DB session rather than this
+    function's shared `db` — SQLAlchemy's AsyncSession is not safe for
+    concurrent use from multiple coroutines, and some briefing_fns (e.g.
+    Jira's) write a refreshed OAuth token to the DB mid-call. Two connectors
+    racing a read/write against the SAME session at the same moment can hang
+    indefinitely with no error, which is the real cause the equivalent chat
+    tool (get_priority_overview) was found to occasionally never respond at
+    all. A separate session per connector removes the shared state entirely.
+    """
     from app.connectors.registry import connector_registry
 
     connectors = [c for c in connector_registry.get_implemented_connectors() if c.briefing_fn]
-    tasks = [connector.briefing_fn(db, user) for connector in connectors]
+    tasks = [_run_briefing_fn_isolated(connector, user) for connector in connectors]
 
     # return_exceptions=True: each briefing_fn already catches its own errors
     # into SourceResult.error, but this is a second line of defense so one
