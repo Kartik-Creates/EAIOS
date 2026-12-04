@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 import httpx
@@ -70,8 +71,8 @@ def _generate_gemini_completion(prompt: str) -> str:
 
     model_name = settings.GEMINI_MODEL
     # Auto-upgrade deprecated/retired Gemini models to current version
-    if model_name in ("gemini-2.0-flash", "gemini-2.5-flash"):
-        model_name = "gemini-3.6-flash"
+    if model_name in ("gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.6-flash"):
+        model_name = "gemini-4-hydrogen"
 
     try:
         from google import genai
@@ -83,13 +84,13 @@ def _generate_gemini_completion(prompt: str) -> str:
                 contents=prompt,
             )
         except Exception as exc:
-            if model_name != "gemini-3.6-flash":
+            if model_name != "gemini-4-hydrogen":
                 logger.warning(
-                    "Gemini completion failed with %s, retrying with gemini-3.6-flash: %s",
+                    "Gemini completion failed with %s, retrying with gemini-4-hydrogen: %s",
                     model_name,
                     exc,
                 )
-                model_name = "gemini-3.6-flash"
+                model_name = "gemini-4-hydrogen"
                 response = client.models.generate_content(
                     model=model_name,
                     contents=prompt,
@@ -116,7 +117,11 @@ async def generate_completion(prompt: str) -> str:
 
     if provider == "gemini":
         logger.info("Routing LLM generation to Gemini API (model=%s)", settings.GEMINI_MODEL)
-        return _generate_gemini_completion(prompt)
+        # _generate_gemini_completion uses the synchronous google-genai client —
+        # run it on a worker thread so a slow Gemini call doesn't block the
+        # single asyncio event loop (and therefore every other concurrent
+        # request) for its entire round-trip.
+        return await asyncio.to_thread(_generate_gemini_completion, prompt)
     elif provider == "ollama":
         logger.info("Routing LLM generation to Ollama (model=%s)", settings.OLLAMA_CHAT_MODEL)
         return await _generate_ollama_completion(prompt)
@@ -347,7 +352,9 @@ async def generate_with_tools(
     provider = settings.LLM_PROVIDER.lower()
 
     if provider == "gemini":
-        return _generate_with_tools_gemini(query, tool_schemas)
+        # Same event-loop-blocking concern as generate_completion() above —
+        # _generate_with_tools_gemini is synchronous.
+        return await asyncio.to_thread(_generate_with_tools_gemini, query, tool_schemas)
     elif provider == "ollama":
         # Ollama: use prompt-based tool selection
         tool_name = await select_tool_ollama(query, tool_schemas)
@@ -388,8 +395,8 @@ def _generate_with_tools_gemini(
 
     model_name = settings.GEMINI_MODEL
     # Auto-upgrade deprecated/retired Gemini models to current version
-    if model_name in ("gemini-2.0-flash", "gemini-2.5-flash"):
-        model_name = "gemini-3.6-flash"
+    if model_name in ("gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.6-flash"):
+        model_name = "gemini-4-hydrogen"
 
     try:
         from google import genai
@@ -412,13 +419,13 @@ def _generate_with_tools_gemini(
                 ),
             )
         except Exception as exc:
-            if model_name != "gemini-3.6-flash":
+            if model_name != "gemini-4-hydrogen":
                 logger.warning(
                     "Gemini tool-calling failed with %s (%s: %s), retrying with "
-                    "gemini-3.6-flash",
+                    "gemini-4-hydrogen",
                     model_name, type(exc).__name__, exc,
                 )
-                model_name = "gemini-3.6-flash"
+                model_name = "gemini-4-hydrogen"
                 response = client.models.generate_content(
                     model=model_name,
                     contents=query,

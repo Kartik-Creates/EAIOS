@@ -169,11 +169,6 @@ async def _get_decrypted_token_unlocked(
         return None
 
     if required_scope_keyword:
-        logger.warning(  # TEMP DEBUG — remove after diagnosis
-            "DEBUG scope check: user_id=%s providers=%s required=%s candidate_rows=%s",
-            user_id, providers, required_scope_keyword,
-            [(r.provider, r.scopes) for r in rows],
-        )
         scoped_rows = [
             r for r in rows
             if required_scope_keyword.lower() in (r.scopes or "").lower()
@@ -1140,10 +1135,19 @@ async def generate_daily_briefing(db: AsyncSession, user: User) -> BriefingRespo
     """Execute all implemented connector briefing functions concurrently, aggregate items, and generate synthesized summary."""
     from app.connectors.registry import connector_registry
 
-    connectors = connector_registry.get_implemented_connectors()
-    tasks = [connector.briefing_fn(db, user) for connector in connectors if connector.briefing_fn]
+    connectors = [c for c in connector_registry.get_implemented_connectors() if c.briefing_fn]
+    tasks = [connector.briefing_fn(db, user) for connector in connectors]
 
-    all_results: list[SourceResult] = await asyncio.gather(*tasks)
+    # return_exceptions=True: each briefing_fn already catches its own errors
+    # into SourceResult.error, but this is a second line of defense so one
+    # connector raising unexpectedly doesn't fail the entire daily briefing
+    # for every other, healthy connector.
+    raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+    all_results: list[SourceResult] = [
+        r if isinstance(r, SourceResult)
+        else SourceResult(source=connector.name, connected=True, error=str(r))
+        for connector, r in zip(connectors, raw_results)
+    ]
 
     # Build per-source status summary
     sources_status: list[SourceStatus] = [

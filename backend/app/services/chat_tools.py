@@ -508,7 +508,19 @@ async def dispatch_tool_call(
             (name, connector_registry.get_connector(name)) for name in _OVERVIEW_SOURCES
         ]
         available = [(name, c) for name, c in named_connectors if c and c.chat_fn]
-        results = await asyncio.gather(*(c.chat_fn(db, user) for _, c in available))
+        # return_exceptions=True: each chat_fn already catches its own errors
+        # into SourceResult.error, but this is a second line of defense so
+        # one connector raising unexpectedly (e.g. a timeout racing its own
+        # httpx client) degrades just that source instead of failing the
+        # entire cross-app overview for every other, healthy connector.
+        raw_results = await asyncio.gather(
+            *(c.chat_fn(db, user) for _, c in available), return_exceptions=True
+        )
+        results = [
+            r if isinstance(r, SourceResult)
+            else SourceResult(source=name, connected=True, error=str(r))
+            for (name, _), r in zip(available, raw_results)
+        ]
         formatted = "\n\n".join(
             _format_source_result(r, label=name)
             for (name, _), r in zip(available, results)
