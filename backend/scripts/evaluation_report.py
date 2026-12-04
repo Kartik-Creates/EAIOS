@@ -327,7 +327,7 @@ async def _judge_quality_with_gemini(query: str, answer: str) -> float | None:
         )
         # Must match the model actually configured in app/core/config.py
         # (settings.GEMINI_MODEL) so quota/behavior matches production.
-        resp = client.models.generate_content(model="gemini-3.8-flash", contents=prompt)
+        resp = client.models.generate_content(model="gemini-3.6-flash", contents=prompt)
         text = resp.text.strip()
         digits = "".join(c for c in text if c.isdigit() or c == ".")
         return float(digits) if digits else None
