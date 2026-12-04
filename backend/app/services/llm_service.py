@@ -20,6 +20,14 @@ class LLMServiceError(RuntimeError):
 # Gemini model is currently configured.
 _RATE_LIMIT_RETRY_ATTEMPTS = 2
 
+# Pause between retry attempts. Kept short (not the more conservative 2s
+# first used) because this delay is paid on EVERY retry, including inside
+# get_priority_overview's 6-connector fan-out where several of these calls
+# can be in flight at once — a shorter, still-nonzero pause keeps the same
+# resilience (same number of attempts) while cutting real end-to-end
+# latency when Gemini is having a flaky moment.
+_RATE_LIMIT_RETRY_DELAY_SECONDS = 1.0
+
 
 def _is_rate_limit_error(exc: Exception) -> bool:
     """True if `exc` looks like a transient, server-side Gemini failure that
@@ -137,7 +145,7 @@ def _generate_gemini_completion(prompt: str) -> str:
                         "(attempt %d/%d), retrying: %s",
                         model_name, attempt, _RATE_LIMIT_RETRY_ATTEMPTS, last_exc,
                     )
-                    time.sleep(2)
+                    time.sleep(_RATE_LIMIT_RETRY_DELAY_SECONDS)
                     try:
                         response = client.models.generate_content(
                             model=model_name,
@@ -506,7 +514,7 @@ def _generate_with_tools_gemini(
                         "(attempt %d/%d), retrying: %s",
                         model_name, attempt, _RATE_LIMIT_RETRY_ATTEMPTS, last_exc,
                     )
-                    time.sleep(2)
+                    time.sleep(_RATE_LIMIT_RETRY_DELAY_SECONDS)
                     try:
                         response = client.models.generate_content(
                             model=model_name,
