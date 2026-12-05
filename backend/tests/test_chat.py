@@ -13,6 +13,7 @@ from app.models.oauth_token import OAuthToken
 from app.models.unanswered_query import UnansweredQuery
 from app.models.user import User
 from app.schemas.briefing import BriefingItem, SourceResult
+from app.services.retrieval_service import RetrievedChunk
 from tests.rag_fixtures import (
     captured_search_calls,
     fake_generate_answer,
@@ -1034,6 +1035,46 @@ async def test_chat_matching_query_returns_answer_with_citations(client):
     assert data.get("conversation_id")
 
     assert captured_search_calls[-1]["allowed_roles"] == ["employee"]
+
+
+@pytest.mark.asyncio
+async def test_chat_rag_fallback_shows_trimmed_excerpt_not_full_chunk(client, monkeypatch):
+    """When generate_answer() fails (e.g. a Gemini 503/504), the degraded
+    answer must show a short excerpt per source — not each full ~800-char
+    chunk verbatim. A real document's chunk can easily be several hundred
+    characters; dumping all of them in full reads as a raw data dump
+    instead of a usable answer, and this already-failed path doesn't
+    benefit from repeating the complete text Gemini already failed on."""
+    long_content = "This is the leave policy. " * 40  # > 200 chars
+
+    async def long_chunk_search(db, query, *, allowed_roles=None, top_k=5, max_distance=0.45):
+        return [RetrievedChunk(
+            chunk_id="c1", document_id="doc-1", document_title="Leave_Policy.pdf",
+            content=long_content, distance=0.1,
+        )]
+
+    async def failing_generate_answer(query, chunks):
+        raise RuntimeError("simulated Gemini failure after retries exhausted")
+
+    monkeypatch.setattr("app.routers.chat.semantic_search", long_chunk_search)
+    monkeypatch.setattr("app.routers.chat.generate_answer", failing_generate_answer)
+
+    token = register_and_login(client, "trimmeduser@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = client.post(
+        "/api/v1/chat",
+        json={"query": "What's our leave policy?"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["source"] == "documents"
+    assert data["flagged_for_review"] is True
+    # The full chunk is 40x27=1080 chars; the fallback must be far shorter
+    # than that, proving it's an excerpt, not the full content repeated.
+    assert len(data["answer"]) < len(long_content)
+    assert "Leave_Policy.pdf" in data["answer"]
 
 
 @pytest.mark.asyncio
