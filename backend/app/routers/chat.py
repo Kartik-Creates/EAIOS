@@ -508,8 +508,16 @@ async def chat(
         answer = await generate_answer(body.query, results)
     except Exception as exc:
         logger.error("generate_answer failed, user_id=%s: %s", current_user.id, exc)
+        # Trimmed to the same length as the citation cards' own preview
+        # (excerpt(), 200 chars) rather than each chunk's full ~800-char
+        # content — this degraded path already sends the full, untrimmed
+        # text through Gemini once (and fails), so showing the complete
+        # text again here adds length without adding new information; a
+        # short preview per source reads far more like an answer and less
+        # like a raw data dump, while real citations below still link out
+        # to the full source for anyone who wants it.
         combined_doc_blocks = "\n\n".join(
-            f"[Source: {chunk.document_title}]\n{chunk.content}" for chunk in results
+            f"[Source: {chunk.document_title}]\n{excerpt(chunk.content)}" for chunk in results
         )
         answer = _raw_data_fallback_answer(combined_doc_blocks)
         rag_failed = True
