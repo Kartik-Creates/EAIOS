@@ -99,8 +99,13 @@ export const ChatMessage = ({ message, userName = 'You' }: ChatMessageProps) => 
         <div className={`message-bubble ${message.isError ? 'error-bubble' : ''}`}>
           <p className="message-text">{message.content}</p>
 
-          {/* Flagged for Review Warning Banner */}
-          {message.flagged_for_review && isDocSource && (
+          {/* Flagged for Review Warning Banner — only when there's genuinely
+              no document match. flagged_for_review is also set when a real
+              match WAS found but the answer-writing step failed (a
+              different, degraded-but-successful case) — citations.length
+              tells those two apart, since only the true no-match case has
+              zero citations. */}
+          {message.flagged_for_review && isDocSource && (!message.citations || message.citations.length === 0) && (
             <div className="flagged-banner">
               <AlertTriangle size={16} className="flagged-icon" />
               <span>
